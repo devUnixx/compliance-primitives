@@ -110,7 +110,7 @@ for contract in "${CONTRACTS[@]}"; do
     --config "$cliff_cfg" \
     --tag-pattern "^${contract}-v[0-9].*" \
     --unreleased \
-    --strip header 2>/dev/null || true)
+    --strip header 2>/dev/null || true) || contract_notes=""
 
   if [ -z "$contract_notes" ]; then
     contract_notes="_No changes for this contract._"
@@ -219,9 +219,9 @@ for wasm in "${WASM_FILES[@]}"; do
   # CLI is unavailable.
   if command -v stellar &>/dev/null; then
     META_DUMP=$(stellar contract info meta \
-      --wasm "$wasm" 2>/dev/null || true)
+      --wasm "$wasm" 2>/dev/null || true) || META_DUMP=""
   else
-    META_DUMP=$(strings "$wasm" 2>/dev/null || true)
+    META_DUMP=$(strings "$wasm" 2>/dev/null || true) || META_DUMP=""
   fi
 
   MISSING=""
@@ -272,7 +272,7 @@ echo "Pushed tag '$TAG' to origin"
 # Write notes to a temp file so multi-line content passes cleanly to gh.
 NOTES_FILE=$(mktemp)
 trap 'rm -f "$NOTES_FILE"' EXIT
-echo "$CHANGELOG_SECTION" > "$NOTES_FILE"
+printf '%s\n' "$CHANGELOG_SECTION" > "$NOTES_FILE"
 
 gh release create "$TAG" \
   --repo "$(gh repo view --json nameWithOwner -q .nameWithOwner)" \

@@ -36,16 +36,26 @@ OUTPUT=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --format) FORMAT="${2:-}"; shift 2 ;;
-    --from) FROM="${2:-}"; shift 2 ;;
-    --to) TO="${2:-}"; shift 2 ;;
-    --output) OUTPUT="${2:-}"; shift 2 ;;
+    --format | --from | --to | --output)
+      if [ "$#" -lt 2 ]; then
+        echo "error: $1 requires a value" >&2
+        usage
+      fi
+      case "$1" in
+        --format) FORMAT="$2" ;;
+        --from) FROM="$2" ;;
+        --to) TO="$2" ;;
+        --output) OUTPUT="$2" ;;
+      esac
+      shift 2
+      ;;
     *)
       echo "error: unknown argument '$1'" >&2
       usage
       ;;
   esac
 done
+=======
 
 case "$FORMAT" in
   json | csv) ;;

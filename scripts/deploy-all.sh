@@ -52,7 +52,7 @@ jq_required() {
 }
 
 jq_optional() {
-  local key="$1" default="${2:-}"
+  local key="$1" default="${2:-}" val
   val="$(jq -r "$key // empty" "$CONFIG_FILE" 2>/dev/null)"
   echo "${val:-$default}"
 }

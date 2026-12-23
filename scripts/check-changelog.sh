@@ -22,20 +22,20 @@ get_current_version() {
         exit 3
     }
     grep -A 50 '^\[workspace\.package\]' Cargo.toml \
-        | grep -E '^version = ' \
+        | { grep -E '^version = ' || true; } \
         | head -1 \
         | sed 's/version = "\(.*\)"/\1/'
 }
 
 # Check if Cargo.toml version was changed
-if git diff HEAD~1 HEAD -- Cargo.toml | grep -q '^[+-].*version = '; then
+if git diff HEAD~1 HEAD -- Cargo.toml | { grep -q '^[+-].*version = ' || true; }; then
     CARGO_VERSION_CHANGED=1
 else
     CARGO_VERSION_CHANGED=0
 fi
 
 # Check if CHANGELOG.md was changed
-if git diff HEAD~1 HEAD -- CHANGELOG.md | grep -q .; then
+if git diff HEAD~1 HEAD -- CHANGELOG.md | { grep -q . || true; }; then
     CHANGELOG_CHANGED=1
 else
     CHANGELOG_CHANGED=0
@@ -55,7 +55,7 @@ validate_per_contract_sections() {
     local release_heading=""
     local has_contract_heading=0
     local failed=0
-    local line
+    local line=""
 
     while IFS= read -r line || [ -n "$line" ]; do
         if [[ "$line" =~ ^##[[:space:]] ]]; then

@@ -40,6 +40,15 @@ Examples in `examples/` are not checked: they are consumer demos, not libraries 
 ### docs/ERRORS.md up to date
 Runs `python3 scripts/generate-errors-docs.py` and fails if `docs/ERRORS.md` differs from the committed copy. Ensures the combined error code reference (generated from every `Error` enum in `contracts/` and `examples/`) stays in sync with the source. Locally: `make check-errors-docs`.
 
+### shellcheck
+Runs `shellcheck` over every `scripts/*.sh` file. Catches common shell bugs (unquoted variables, unsafe `rm`, missing `set -e`, etc.) before they reach users. Locally: `shellcheck scripts/*.sh`.
+
+### coverage
+Runs `cargo llvm-cov --workspace --lcov --output-path lcov.info` and uploads the report as a workflow artifact. A coverage summary is posted as a PR comment (updated in place on each push) and the coverage percentage is surfaced via the coverage badge. Locally: `cargo llvm-cov --workspace --summary-only`.
+
+### events doc check
+Runs `scripts/check-events-doc.sh` and fails if `EVENTS.md` does not list every event emitted in code (or lists events that are no longer emitted). Keeps the event documentation in sync with the source. Locally: `scripts/check-events-doc.sh`.
+
 ## Scheduled Jobs (.github/workflows/scheduled-deny.yml)
 
 ### Scheduled cargo-deny check (weekly)
@@ -61,6 +70,9 @@ make test        # Runs cargo test (mirrors the CI test job)
 make lint        # Runs clippy and formatting checks (mirrors CI lint jobs)
 make build       # Builds wasm for all contracts (mirrors wasm build job)
 cargo deny check # Runs dependency checks locally
+shellcheck scripts/*.sh                  # Mirrors the shellcheck job
+cargo llvm-cov --workspace --summary-only # Mirrors the coverage job
+scripts/check-events-doc.sh              # Mirrors the events doc check job
 ```
 
 ## Adding New CI Jobs

@@ -21,7 +21,7 @@
 set -uo pipefail  # note: no -e so we can continue past failures
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 
 RUN_TEST=0
 RUN_CLIPPY=0
@@ -40,18 +40,18 @@ done
 MEMBERS=()
 in_members=0
 while IFS= read -r line; do
-  if echo "$line" | grep -qE '^\[workspace\]'; then
+  if printf '%s\n' "$line" | grep -qE '^\[workspace\]'; then
     in_members=0
   fi
-  if echo "$line" | grep -qE '^members\s*='; then
+  if printf '%s\n' "$line" | grep -qE '^members\s*='; then
     in_members=1
   fi
   if [ "$in_members" -eq 1 ]; then
-    member=$(echo "$line" | sed -n 's/.*"\(.*\)".*/\1/p')
+    member=$(printf '%s\n' "$line" | sed -n 's/.*"\(.*\)".*/\1/p')
     if [ -n "$member" ]; then
       MEMBERS+=("$member")
     fi
-    if echo "$line" | grep -q '\]'; then
+    if printf '%s\n' "$line" | grep -q '\]'; then
       in_members=0
     fi
   fi
@@ -87,7 +87,7 @@ run_step() {
     echo "pass"
   else
     echo "✗"
-    cat /tmp/check-all-output | head -20
+    head -20 /tmp/check-all-output
     OVERALL_PASS=0
     echo "fail"
   fi
@@ -110,14 +110,14 @@ for member_path in "${MEMBERS[@]}"; do
 
   echo "── $crate_name ($member_path)"
 
-  CHECK_RESULT[$crate_name]=$(run_step "$crate_name" "check" cargo check -p "$crate_name" --all-targets 2>&1)
+  CHECK_RESULT["$crate_name"]=$(run_step "$crate_name" "check" cargo check -p "$crate_name" --all-targets 2>&1)
 
   if [ "$RUN_TEST" -eq 1 ]; then
-    TEST_RESULT[$crate_name]=$(run_step "$crate_name" "test" cargo test -p "$crate_name" 2>&1)
+    TEST_RESULT["$crate_name"]=$(run_step "$crate_name" "test" cargo test -p "$crate_name" 2>&1)
   fi
 
   if [ "$RUN_CLIPPY" -eq 1 ]; then
-    CLIPPY_RESULT[$crate_name]=$(run_step "$crate_name" "clippy" \
+    CLIPPY_RESULT["$crate_name"]=$(run_step "$crate_name" "clippy" \
       cargo clippy -p "$crate_name" --all-targets -- -D warnings 2>&1)
   fi
 done

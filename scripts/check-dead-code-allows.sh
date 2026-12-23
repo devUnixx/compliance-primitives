@@ -52,7 +52,7 @@ check_file_line() {
   this_line=$(sed -n "${lineno}p" "$file")
 
   # Check if either line contains an issue reference.
-  if echo "$prev_line$this_line" | grep -q "$ISSUE_PATTERN"; then
+  if printf '%s%s\n' "$prev_line" "$this_line" | grep -q "$ISSUE_PATTERN"; then
     return 0  # has a linked issue
   fi
 
@@ -94,13 +94,13 @@ else
       @@*)
         # Extract the new-file starting line from the @@ hunk header.
         # Format: @@ -old_start,old_count +new_start,new_count @@
-        NEW_START=$(echo "$diff_line" | sed -n 's/^@@ -[0-9,]* +\([0-9]*\).*/\1/p')
+        NEW_START=$(printf '%s\n' "$diff_line" | sed -n 's/^@@ -[0-9,]* +\([0-9]*\).*/\1/p')
         CURRENT_NEW_LINE="${NEW_START:-0}"
         ;;
       +*)
         # An added line.
         stripped="${diff_line:1}"  # remove leading '+'
-        if echo "$stripped" | grep -q '#\[allow(dead_code)\]'; then
+        if printf '%s\n' "$stripped" | grep -q '#\[allow(dead_code)\]'; then
           if [ -n "$CURRENT_FILE" ] && [ -f "$CURRENT_FILE" ]; then
             check_file_line "$CURRENT_FILE" "$CURRENT_NEW_LINE"
           fi

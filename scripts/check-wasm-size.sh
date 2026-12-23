@@ -44,7 +44,11 @@ if [ "${#BUDGETED_CRATES[@]}" -eq 0 ]; then
 fi
 
 echo "==> Building budgeted contracts to wasm …"
-cargo build --target wasm32v1-none --release "${BUDGETED_CRATES[@]/#/-p}"
+cargo_args=()
+for crate in "${BUDGETED_CRATES[@]}"; do
+  cargo_args+=(-p "$crate")
+done
+cargo build --target wasm32v1-none --release "${cargo_args[@]}"
 echo ""
 
 get_field() {

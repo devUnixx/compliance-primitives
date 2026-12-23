@@ -35,7 +35,10 @@ DOCKER_IMAGE="rust:1.82.0"
 # Temporary directories for build artifacts
 BUILD1_DIR=$(mktemp -d)
 BUILD2_DIR=$(mktemp -d)
-trap "rm -rf $BUILD1_DIR $BUILD2_DIR" EXIT
+cleanup() {
+    rm -rf "$BUILD1_DIR" "$BUILD2_DIR"
+}
+trap cleanup EXIT
 
 echo "Verifying reproducible builds for Soroban contracts"
 echo "=================================================="
@@ -95,10 +98,10 @@ for contract_dir in "$CONTRACTS_DIR"/*; do
 
         if diff -q "$BUILD1_WASM" "$BUILD2_WASM" > /dev/null; then
             echo "  ✓ Reproducible: Builds match byte-for-byte"
-            ((PASSED++))
+            PASSED=$((PASSED + 1))
         else
             echo "  ✗ Not reproducible: Builds differ"
-            ((FAILED++))
+            FAILED=$((FAILED + 1))
         fi
     else
         echo "  ⚠ Skipped: Build artifacts not found"
@@ -111,7 +114,7 @@ echo "=================================================="
 echo "Results: $PASSED passed, $FAILED failed"
 echo "=================================================="
 
-if [ $FAILED -gt 0 ]; then
+if [ "$FAILED" -gt 0 ]; then
     exit 1
 fi
 

@@ -31,8 +31,10 @@ network="${2:-}"
 identity="${3:-}"
 
 propose() {
-  local wasm_hash="$1"; shift
-  local delay="$1"; shift
+  local wasm_hash="$1"
+  shift
+  local delay="$1"
+  shift
   local contracts=("$@")  # allowlist, denylist, jurisdiction
 
   for id in "${contracts[@]}"; do
@@ -48,7 +50,7 @@ propose() {
   done
   echo
   echo "Proposed on all three contracts. Wait >= $delay ledgers, then run:"
-  echo "  $0 commit $network $identity ${contracts[*]}"
+  echo "  $0 commit $network $identity ${contracts[*]:-}"
 }
 
 commit() {
@@ -69,7 +71,9 @@ commit() {
 case "$cmd" in
   propose)
     shift 3
-    wasm_hash="${1:-}"; delay="${2:-}"; shift 2
+    wasm_hash="${1:-}"
+    delay="${2:-}"
+    shift 2
     [ -n "$wasm_hash" ] && [ -n "$delay" ] && [ "$#" -eq 3 ] || {
       echo "usage: $0 propose <network> <identity> <wasm_hash> <delay_ledgers> <allowlist_id> <denylist_id> <jurisdiction_id>" >&2
       exit 2

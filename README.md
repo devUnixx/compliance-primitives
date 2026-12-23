@@ -5,6 +5,7 @@ gating and jurisdiction checks for RWA and stablecoin issuers, built on
 Soroban.
 
 [![CI](https://github.com/stellar-compliance-kit/compliance-primitives/actions/workflows/ci.yml/badge.svg)](https://github.com/stellar-compliance-kit/compliance-primitives/actions/workflows/ci.yml)
+[![Coverage](https://github.com/stellar-compliance-kit/compliance-primitives/actions/workflows/coverage.yml/badge.svg)](https://github.com/stellar-compliance-kit/compliance-primitives/actions/workflows/coverage.yml)
 
 ## The problem
 

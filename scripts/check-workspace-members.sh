@@ -46,11 +46,11 @@ duplicates=()
 # Check for duplicate entries in the workspace members list.
 # Extract member paths from Cargo.toml and look for any that appear more than once.
 while IFS= read -r member; do
-  count=$(grep -c "^\s*\"${member}\",\?\s*$" Cargo.toml || true)
+  count=$(grep -cE "^[[:space:]]*\"${member}\",?[[:space:]]*$" Cargo.toml || true)
   if [ "$count" -gt 1 ]; then
     duplicates+=("$member")
   fi
-done < <(grep -oP '(?<=")(contracts|examples)/[^"]+(?=")' Cargo.toml | sort -u)
+done < <(grep -oE '"(contracts|examples)/[^"]+"' Cargo.toml | tr -d '"' | sort -u)
 
 if [ "${#duplicates[@]}" -gt 0 ]; then
   echo "error: the following crates appear more than once in [workspace] members in Cargo.toml:" >&2
@@ -62,15 +62,17 @@ if [ "${#duplicates[@]}" -gt 0 ]; then
   exit 1
 fi
 
+shopt -s nullglob
 for dir in contracts/*/ examples/*/; do
   dir="${dir%/}"
   [ -f "${dir}/Cargo.toml" ] || continue
   is_excluded "$dir" && continue
 
-  if ! grep -q "^\s*\"${dir}\",\?\s*$" Cargo.toml; then
+  if ! grep -qE "^[[:space:]]*\"${dir}\",?[[:space:]]*$" Cargo.toml; then
     missing+=("$dir")
   fi
 done
+shopt -u nullglob
 
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "error: the following crates are missing from [workspace] members in Cargo.toml:" >&2

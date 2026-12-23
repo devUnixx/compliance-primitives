@@ -22,7 +22,7 @@ cd "$REPO_ROOT"
 
 SOURCE_IDENTITY="${STELLAR_SOURCE:-default}"
 NETWORK="${STELLAR_NETWORK:-testnet}"
-ALLOWED_CODES="${ALLOWED_CODES:-[\"US\",\"CA\"]}"
+ALLOWED_CODES="${ALLOWED_CODES:-'["US","CA"]'}"
 TESTNET_IDS_FILE="$REPO_ROOT/testnet-ids.json"
 
 if [ -z "${RELEASE:-}" ]; then
@@ -118,13 +118,13 @@ stellar contract invoke \
 
 echo "==> Recording contract IDs in testnet-ids.json (release: $RELEASE)..."
 RELEASE="$RELEASE" \
-NETWORK="$NETWORK" \
-ALLOWLIST_ID="$ALLOWLIST_ID" \
-GATE_ID="$GATE_ID" \
-JURISDICTION_ID="$JURISDICTION_ID" \
-RWA_ID="$RWA_ID" \
-TESTNET_IDS_FILE="$TESTNET_IDS_FILE" \
-node --input-type=module -e '
+  NETWORK="$NETWORK" \
+  ALLOWLIST_ID="$ALLOWLIST_ID" \
+  GATE_ID="$GATE_ID" \
+  JURISDICTION_ID="$JURISDICTION_ID" \
+  RWA_ID="$RWA_ID" \
+  TESTNET_IDS_FILE="$TESTNET_IDS_FILE" \
+  node --input-type=module -e '
 import { readFileSync, writeFileSync } from "node:fs";
 
 const file = process.env.TESTNET_IDS_FILE;
@@ -158,15 +158,15 @@ node "$REPO_ROOT/scripts/update-testnet-ids.mjs"
 cat <<EOF
 
 ============================================================
-RWA testnet reference deployment ($NETWORK)
+RWA testnet reference deployment (${NETWORK})
 ============================================================
-Release:            $RELEASE
-Issuer / admin:     $ISSUER
-allowlist-token:    $ALLOWLIST_ID
-denylist-gate:      $GATE_ID
-jurisdiction-flag:  $JURISDICTION_ID
-rwa-token:          $RWA_ID
-allowed_codes:      $ALLOWED_CODES
+Release:            ${RELEASE}
+Issuer / admin:     ${ISSUER}
+allowlist-token:    ${ALLOWLIST_ID}
+denylist-gate:      ${GATE_ID}
+jurisdiction-flag:  ${JURISDICTION_ID}
+rwa-token:          ${RWA_ID}
+allowed_codes:      ${ALLOWED_CODES}
 ============================================================
 Contract IDs recorded in testnet-ids.json and README updated.
 EOF
