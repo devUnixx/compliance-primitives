@@ -28,11 +28,11 @@
 
 import process from "node:process";
 import { loadConfig } from "./config.js";
-import { ComplianceDb } from "./db.js";
 import { HealthServer } from "./health.js";
 import { Indexer } from "./indexer.js";
 import { runQuery } from "./query.js";
 import { SorobanRpc } from "./rpc.js";
+import { createStorage, describeStorageTarget } from "./storage/index.js";
 
 async function dryRun(): Promise<void> {
   console.log("=== compliance-indexer dry-run ===\n");
@@ -49,7 +49,8 @@ async function dryRun(): Promise<void> {
   console.log("Config:");
   console.log(`  RPC URL:          ${config.rpcUrl}`);
   console.log(`  Network:          ${config.networkPassphrase}`);
-  console.log(`  DB path:          ${config.dbPath}`);
+  console.log(`  Storage backend:  ${config.storageBackend}`);
+  console.log(`  Storage target:   ${describeStorageTarget(config)}`);
   console.log(`  Poll interval:    ${config.pollIntervalMs}ms`);
   console.log(`  Start ledger:     ${config.startLedger}`);
   const contracts: [string, string][] = [
@@ -91,7 +92,8 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig();
-  const db = await ComplianceDb.open(config.dbPath);
+  const storage = createStorage(config);
+  await storage.init();
 
   // Start the health/metrics HTTP server if HEALTH_PORT is configured.
   let health: HealthServer | undefined;
@@ -101,18 +103,17 @@ async function main(): Promise<void> {
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       throw new Error(`Invalid HEALTH_PORT: ${healthPortRaw} — must be a TCP port number (1–65535)`);
     }
-    health = new HealthServer(db, { port });
+    health = new HealthServer(storage, { port });
     health.start();
   }
 
-  const indexer = new Indexer(config, db, health);
+  const indexer = new Indexer(config, storage, health);
 
   function shutdown(signal: string): void {
     console.log(`\nReceived ${signal}, shutting down…`);
     indexer.stop();
     health?.stop();
-    db.close();
-    process.exit(0);
+    void storage.close().finally(() => process.exit(0));
   }
 
   process.on("SIGINT", () => shutdown("SIGINT"));

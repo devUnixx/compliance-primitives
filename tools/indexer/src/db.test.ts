@@ -8,8 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import initSqlJs from "sql.js/dist/sql-asm.js";
-import { ComplianceDb } from "./db.js";
-import type { RawEvent } from "./db.js";
+import { ComplianceDb, createStorage, SqliteStorage, PostgresStorage } from "./db.js";
+import type { RawEvent, Storage } from "./db.js";
 
 function makeTempDbPath(): string {
   return path.join(os.tmpdir(), `test-db-${Date.now()}-${Math.random()}.db`);
@@ -386,5 +386,232 @@ test("ComplianceDb: multiple contracts can coexist", async () => {
     db.close();
   } finally {
     if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Storage abstraction tests
+// ---------------------------------------------------------------------------
+
+test("SqliteStorage: implements the Storage interface", async () => {
+  const dbPath = makeTempDbPath();
+  try {
+    const storage: Storage = await SqliteStorage.open(dbPath);
+    assert.equal(typeof storage.applyEvents, "function");
+    assert.equal(typeof storage.getState, "function");
+    assert.equal(typeof storage.setState, "function");
+    assert.equal(typeof storage.getLastIndexedLedger, "function");
+    assert.equal(typeof storage.setLastIndexedLedger, "function");
+    assert.equal(typeof storage.getEventCount, "function");
+    assert.equal(typeof storage.close, "function");
+    storage.close();
+  } finally {
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+test("SqliteStorage: applyEvents and state round-trip through the interface", async () => {
+  const dbPath = makeTempDbPath();
+  try {
+    const storage = await SqliteStorage.open(dbPath);
+    storage.applyEvents([
+      makeEvent({ eventType: "AllowAdd", address: "GALLOW1" }),
+      makeEvent({ eventType: "DenyAdd", address: "GDENY1" }),
+    ]);
+
+    assert.equal(storage.getEventCount("CONTRACT_ID_1"), 2);
+    assert.equal(storage.getState("missing"), undefined);
+
+    storage.setState("cursor", "42");
+    assert.equal(storage.getState("cursor"), "42");
+
+    storage.setLastIndexedLedger(999);
+    assert.equal(storage.getLastIndexedLedger(), 999);
+
+    storage.close();
+  } finally {
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+test("SqliteStorage: persists across reopen", async () => {
+  const dbPath = makeTempDbPath();
+  try {
+    let storage = await SqliteStorage.open(dbPath);
+    storage.applyEvents([makeEvent({ eventType: "DenyAdd", address: "GDENY1" })]);
+    storage.setLastIndexedLedger(555);
+    storage.close();
+
+    storage = await SqliteStorage.open(dbPath);
+    assert.equal(storage.getEventCount("CONTRACT_ID_1"), 1);
+    assert.equal(storage.getLastIndexedLedger(), 555);
+    storage.close();
+  } finally {
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+test("createStorage: selects sqlite backend by default", async () => {
+  const dbPath = makeTempDbPath();
+  try {
+    const storage = await createStorage({ backend: "sqlite", sqlitePath: dbPath });
+    assert.ok(storage instanceof SqliteStorage);
+    assert.ok(fs.existsSync(dbPath));
+    storage.close();
+  } finally {
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+test("createStorage: selects sqlite backend when no config is given", async () => {
+  const dbPath = makeTempDbPath();
+  const prev = process.env.INDEXER_DB_PATH;
+  process.env.INDEXER_DB_PATH = dbPath;
+  try {
+    const storage = await createStorage();
+    assert.ok(storage instanceof SqliteStorage);
+    storage.close();
+  } finally {
+    if (prev === undefined) delete process.env.INDEXER_DB_PATH;
+    else process.env.INDEXER_DB_PATH = prev;
+    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+  }
+});
+
+test("createStorage: selects postgres backend when configured", async () => {
+  const storage = await createStorage({
+    backend: "postgres",
+    postgresUrl: "postgres://user:pass@localhost:5432/indexer",
+  });
+  assert.ok(storage instanceof PostgresStorage);
+});
+
+test("createStorage: rejects postgres backend without a connection string", async () => {
+  await assert.rejects(
+    () => createStorage({ backend: "postgres" }),
+    /postgres/i
+  );
+});
+
+test("createStorage: rejects unknown backend", async () => {
+  await assert.rejects(
+    () => createStorage({ backend: "mysql" as any }),
+    /backend/i
+  );
+});
+
+test("PostgresStorage: schema SQL creates all required tables", () => {
+  const sql = PostgresStorage.schemaSql();
+  for (const table of [
+    "schema_migrations",
+    "events",
+    "allowlist",
+    "denylist",
+    "jurisdictions",
+    "indexer_state",
+  ]) {
+    assert.ok(
+      sql.includes(`CREATE TABLE IF NOT EXISTS ${table}`),
+      `schema SQL should create ${table}`
+    );
+  }
+  assert.ok(sql.includes("SERIAL PRIMARY KEY"));
+  assert.ok(sql.includes("signer_address"));
+  assert.ok(sql.includes("policy_passed"));
+});
+
+test("PostgresStorage: migration SQL is idempotent and ordered", () => {
+  const migrations = PostgresStorage.migrations();
+  assert.ok(migrations.length >= 3);
+  const versions = migrations.map((m) => m.version);
+  assert.deepEqual(versions, [...versions].sort((a, b) => a - b));
+  assert.equal(new Set(versions).size, versions.length);
+  for (const m of migrations) {
+    assert.ok(m.sql.trim().length > 0);
+  }
+  // v3 migration adds the policy/multisig columns
+  const v3 = migrations.find((m) => m.version === 3);
+  assert.ok(v3);
+  assert.ok(v3!.sql.includes("ADD COLUMN IF NOT EXISTS signer_address"));
+  assert.ok(v3!.sql.includes("ADD COLUMN IF NOT EXISTS policy_passed"));
+});
+
+test("PostgresStorage: insert event query uses positional parameters", () => {
+  const { sql, params } = PostgresStorage.buildInsertEventQuery(
+    makeEvent({ eventType: "Blocked", address: "GFROM1", addressTo: "GTO1", amount: "1000" })
+  );
+  assert.ok(sql.startsWith("INSERT INTO events"));
+  assert.ok(sql.includes("$1"));
+  assert.ok(sql.includes("$18"));
+  assert.equal(params.length, 18);
+  assert.equal(params[0], 100); // ledger_sequence
+  assert.equal(params[2], "CONTRACT_ID_1"); // contract_id
+  assert.equal(params[3], "Blocked"); // event_type
+  assert.equal(params[5], "GTO1"); // address_to
+  assert.equal(params[6], "1000"); // amount
+});
+
+test("PostgresStorage: upsert state query uses ON CONFLICT", () => {
+  const { sql, params } = PostgresStorage.buildSetStateQuery("cursor", "42");
+  assert.ok(sql.includes("INSERT INTO indexer_state"));
+  assert.ok(sql.includes("ON CONFLICT"));
+  assert.deepEqual(params, ["cursor", "42"]);
+});
+
+test("PostgresStorage: getState query selects by key", () => {
+  const { sql, params } = PostgresStorage.buildGetStateQuery("cursor");
+  assert.ok(sql.includes("SELECT value FROM indexer_state"));
+  assert.ok(sql.includes("$1"));
+  assert.deepEqual(params, ["cursor"]);
+});
+
+test("PostgresStorage: allowlist/denylist queries are parameterized", () => {
+  const add = PostgresStorage.buildListMutationQuery("allowlist", "add", "CONTRACT_ID_1", "GALLOW1");
+  assert.ok(add.sql.includes("INSERT INTO allowlist"));
+  assert.ok(add.sql.includes("ON CONFLICT"));
+  assert.deepEqual(add.params, ["CONTRACT_ID_1", "GALLOW1"]);
+
+  const remove = PostgresStorage.buildListMutationQuery("denylist", "remove", "CONTRACT_ID_1", "GDENY1");
+  assert.ok(remove.sql.includes("DELETE FROM denylist"));
+  assert.deepEqual(remove.params, ["CONTRACT_ID_1", "GDENY1"]);
+});
+
+test("PostgresStorage: rejects invalid table names in list mutation builder", () => {
+  assert.throws(
+    () => PostgresStorage.buildListMutationQuery("events; DROP TABLE events" as any, "add", "C", "A"),
+    /table/i
+  );
+});
+
+test("PostgresStorage: getEventCount query is scoped by contract", () => {
+  const { sql, params } = PostgresStorage.buildEventCountQuery("CONTRACT_ID_1");
+  assert.ok(sql.includes("SELECT COUNT(*) FROM events"));
+  assert.ok(sql.includes("contract_id = $1"));
+  assert.deepEqual(params, ["CONTRACT_ID_1"]);
+});
+
+test("PostgresStorage: integration round-trip (requires TEST_DATABASE_URL)", async (t) => {
+  const url = process.env.TEST_DATABASE_URL;
+  if (!url) {
+    t.skip("TEST_DATABASE_URL not set; skipping Postgres integration test");
+    return;
+  }
+
+  const storage = await PostgresStorage.open(url);
+  try {
+    storage.applyEvents([
+      makeEvent({ eventType: "AllowAdd", address: "GALLOW_PG" }),
+      makeEvent({ eventType: "DenyAdd", address: "GDENY_PG" }),
+    ]);
+
+    assert.ok(storage.getEventCount("CONTRACT_ID_1") >= 2);
+
+    storage.setState("pg_test_key", "pg_test_value");
+    assert.equal(storage.getState("pg_test_key"), "pg_test_value");
+
+    storage.setLastIndexedLedger(4242);
+    assert.equal(storage.getLastIndexedLedger(), 4242);
+  } finally {
+    storage.close();
   }
 });

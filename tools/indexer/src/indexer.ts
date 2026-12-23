@@ -12,7 +12,7 @@
  */
 
 import type { Config } from "./config.js";
-import type { ComplianceDb } from "./db.js";
+import type { Storage } from "./storage.js";
 import type { HealthServer } from "./health.js";
 import { SorobanRpc } from "./rpc.js";
 import { decodeEvent } from "./decoder.js";
@@ -24,7 +24,7 @@ export class Indexer {
 
   constructor(
     private readonly config: Config,
-    private readonly db: ComplianceDb,
+    private readonly db: Storage,
     /** Optional health server; if provided, recordPoll() is called after each successful poll */
     private readonly health?: HealthServer
   ) {
@@ -83,7 +83,7 @@ export class Indexer {
     }
 
     // Determine start ledger
-    const lastIndexed = this.db.getLastIndexedLedger();
+    const lastIndexed = await this.db.getLastIndexedLedger();
     const startLedger =
       lastIndexed > 0
         ? lastIndexed + 1
@@ -142,7 +142,7 @@ export class Indexer {
         .filter((e): e is NonNullable<typeof e> => e !== null);
 
       if (decoded.length > 0) {
-        this.db.applyEvents(decoded);
+        await this.db.applyEvents(decoded);
         totalProcessed += decoded.length;
       }
 
@@ -165,7 +165,7 @@ export class Indexer {
     const indexedThrough = eventHorizon === null || eventHorizon < startLedger
       ? lastIndexed
       : Math.min(targetLedger, eventHorizon);
-    if (indexedThrough > lastIndexed) this.db.setLastIndexedLedger(indexedThrough);
+    if (indexedThrough > lastIndexed) await this.db.setLastIndexedLedger(indexedThrough);
 
     if (totalProcessed > 0) {
       console.log(`Processed ${totalProcessed} event(s) through ledger ${indexedThrough}`);

@@ -15,6 +15,7 @@ Subcommands:
   jurisdiction set|add|remove <address> <code>
   freeze freeze|unfreeze <address> [--contract allowlist|circuit-breaker]
   pause pause|unpause [--contract allowlist|denylist|jurisdiction]
+  completion <shell>    Print a shell completion script (bash|zsh)
 
 Global options:
   --config <file>       Config file (default: compliance-cli.env)
@@ -199,6 +200,107 @@ function getGlobal(argv) {
   return null;
 }
 
+const COMPLETION_SUBCOMMANDS = ['allowlist', 'denylist', 'jurisdiction', 'freeze', 'pause', 'completion'];
+const COMPLETION_GLOBAL_OPTIONS = ['--config', '--network', '--source', '--admin', '--dry-run', '--help'];
+const COMPLETION_ACTIONS = {
+  allowlist: ['add', 'remove'],
+  denylist: ['add', 'remove'],
+  jurisdiction: ['set', 'add', 'remove'],
+  freeze: ['freeze', 'unfreeze'],
+  pause: ['pause', 'unpause'],
+  completion: ['bash', 'zsh'],
+};
+
+function completionBash() {
+  const subcommands = COMPLETION_SUBCOMMANDS.join(' ');
+  const globalOptions = COMPLETION_GLOBAL_OPTIONS.join(' ');
+  const actionCases = Object.entries(COMPLETION_ACTIONS)
+    .map(([name, actions]) => `    ${name}) words="${actions.join(' ')}" ;;`)
+    .join('\n');
+  return `# bash completion for compliance-cli
+_compliance_cli() {
+  local cur prev words cword
+  COMPREPLY=()
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  local subcommand=""
+  local i
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    case "\${COMP_WORDS[i]}" in
+      allowlist|denylist|jurisdiction|freeze|pause|completion)
+        subcommand="\${COMP_WORDS[i]}"
+        break
+        ;;
+    esac
+  done
+
+  local words=""
+  if [[ -z "$subcommand" ]]; then
+    words="${subcommands} ${globalOptions}"
+  else
+    case "$subcommand" in
+${actionCases}
+    esac
+    words="$words ${globalOptions}"
+  fi
+
+  case "$prev" in
+    --contract) words="allowlist denylist jurisdiction circuit-breaker" ;;
+    --config) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
+  esac
+
+  COMPREPLY=( $(compgen -W "$words" -- "$cur") )
+  return 0
+}
+complete -F _compliance_cli compliance-cli
+`;
+}
+
+function completionZsh() {
+  const subcommands = COMPLETION_SUBCOMMANDS.join(' ');
+  const globalOptions = COMPLETION_GLOBAL_OPTIONS.join(' ');
+  const actionCases = Object.entries(COMPLETION_ACTIONS)
+    .map(([name, actions]) => `    ${name}) _values 'action' ${actions.join(' ')} ;;`)
+    .join('\n');
+  return `#compdef compliance-cli
+# zsh completion for compliance-cli
+_compliance_cli() {
+  local -a subcommands global_options
+  subcommands=(${subcommands})
+  global_options=(${globalOptions})
+
+  local subcommand=""
+  local word
+  for word in "\${words[@]:1}"; do
+    case "$word" in
+      allowlist|denylist|jurisdiction|freeze|pause|completion)
+        subcommand="$word"
+        break
+        ;;
+    esac
+  done
+
+  if [[ -z "$subcommand" ]]; then
+    _describe 'subcommand' subcommands
+    _describe 'option' global_options
+    return
+  fi
+
+  case "$subcommand" in
+${actionCases}
+  esac
+  _describe 'option' global_options
+}
+compdef _compliance_cli compliance-cli
+`;
+}
+
+function generateCompletion(shell) {
+  if (shell === 'bash') return completionBash();
+  if (shell === 'zsh') return completionZsh();
+  return null;
+}
+
 function normalizeAction(action, allowed) {
   const aliases = { add: 'add', set: 'set', remove: 'remove', del: 'remove',
     freeze: 'freeze', unfreeze: 'unfreeze', pause: 'pause', unpause: 'unpause' };
@@ -292,6 +394,15 @@ function main(argv) {
     return fail(`unknown freeze contract: ${contract}`);
   }
 
+  if (subcommand === 'completion') {
+    const shell = rest.shift();
+    if (!shell) return fail('completion requires a shell: bash or zsh');
+    const script = generateCompletion(shell);
+    if (!script) return fail(`unsupported shell: ${shell} (expected bash or zsh)`);
+    process.stdout.write(script);
+    return true;
+  }
+
   if (subcommand === 'pause') {
     const action = normalizeAction(rest.shift(), ['pause', 'unpause']);
     if (!action) return usage(1);
@@ -311,4 +422,4 @@ function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2));
 
-module.exports = { loadConfig, parseArgs, idFor, main };
+module.exports = { loadConfig, parseArgs, idFor, main, generateCompletion };

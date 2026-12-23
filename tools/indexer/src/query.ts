@@ -14,11 +14,16 @@
  *   --limit <n>         Max rows to return (default: 100).
  *   --offset <n>        Row offset for pagination (default: 0).
  *   --json              Output raw JSON instead of the human-readable table.
+ *
+ * Storage backend:
+ *   SQLite   (default) — uses --db, $DB_PATH, or ./compliance.db.
+ *   Postgres           — set STORAGE_BACKEND=postgres and DATABASE_URL=postgres://…
  */
 
 import path from "node:path";
 import process from "node:process";
-import { ComplianceDb, type RawEvent } from "./db.js";
+import type { RawEvent } from "./db.js";
+import { openStorage, type StorageConfig } from "./storage/index.js";
 
 // ---------------------------------------------------------------------------
 // Argument parsing (no external deps — keeps the tool self-contained)
@@ -27,6 +32,8 @@ import { ComplianceDb, type RawEvent } from "./db.js";
 interface QueryArgs {
   address: string;
   dbPath: string;
+  databaseUrl?: string;
+  backend?: string;
   contractId?: string;
   eventType?: string;
   limit: number;
@@ -38,6 +45,8 @@ function parseArgs(argv: string[]): QueryArgs {
   const args: QueryArgs = {
     address: "",
     dbPath: process.env["DB_PATH"] ?? path.join(process.cwd(), "compliance.db"),
+    databaseUrl: process.env["DATABASE_URL"],
+    backend: process.env["STORAGE_BACKEND"],
     limit: 100,
     offset: 0,
     json: false,
@@ -56,6 +65,16 @@ function parseArgs(argv: string[]): QueryArgs {
       case "--db":
         if (!next) fatal("--db requires a value");
         args.dbPath = next;
+        i++;
+        break;
+      case "--database-url":
+        if (!next) fatal("--database-url requires a value");
+        args.databaseUrl = next;
+        i++;
+        break;
+      case "--backend":
+        if (!next) fatal("--backend requires a value");
+        args.backend = next;
         i++;
         break;
       case "--contract":
@@ -119,6 +138,8 @@ Required:
 
 Optional:
   --db <path>          Path to compliance.db  (default: $DB_PATH or ./compliance.db)
+  --backend <name>     Storage backend: sqlite | postgres (default: $STORAGE_BACKEND or sqlite)
+  --database-url <url> Postgres connection string (default: $DATABASE_URL)
   --contract <id>      Filter by contract ID
   --type <eventType>   Filter by event type   (AllowAdd|AllowRemove|DenyAdd|DenyRemove|
                                                JurisdictionSet|Blocked|ComplianceEvent)
@@ -126,6 +147,11 @@ Optional:
   --offset <n>         Row offset             (default: 0)
   --json               Output raw JSON
   --help, -h           Show this help
+
+Storage backends:
+  sqlite               Default. Uses --db, $DB_PATH, or ./compliance.db
+  postgres             Set STORAGE_BACKEND=postgres and DATABASE_URL=postgres://user:pass@host:5432/db
+                       (or pass --backend postgres --database-url <url>)
 `.trim());
 }
 
@@ -161,23 +187,29 @@ function formatEvent(e: RawEvent): string {
 export async function runQuery(argv: string[] = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
 
-  let db: ComplianceDb;
+  const storageConfig: StorageConfig = {
+    backend: args.backend,
+    dbPath: args.dbPath,
+    databaseUrl: args.databaseUrl,
+  };
+
+  let storage;
   try {
-    db = await ComplianceDb.open(args.dbPath);
+    storage = await openStorage(storageConfig);
   } catch (err) {
-    fatal(`Could not open database at ${args.dbPath}: ${err instanceof Error ? err.message : String(err)}`);
+    fatal(`Could not open storage: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   let events: RawEvent[];
   try {
-    events = db.queryEventsByAddress(args.address, {
+    events = await storage.queryEventsByAddress(args.address, {
       contractId: args.contractId,
       eventType:  args.eventType,
       limit:      args.limit,
       offset:     args.offset,
     });
   } finally {
-    db.close();
+    await storage.close();
   }
 
   if (args.json) {

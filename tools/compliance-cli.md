@@ -32,3 +32,52 @@ node tools/compliance-cli pause unpause --contract jurisdiction
 
 Use `--config <file>` to select another environment or JSON config file.
 Use `--dry-run` to print the exact Stellar CLI command without submitting it.
+
+## Shell completion
+
+The `completion <shell>` subcommand prints a completion script for `bash` or `zsh`
+to stdout. It does not require a config file or network access.
+
+```sh
+node tools/compliance-cli completion bash
+node tools/compliance-cli completion zsh
+```
+
+### bash
+
+Load the completion into the current shell:
+
+```sh
+source <(node tools/compliance-cli completion bash)
+```
+
+To install it permanently, write the script to a directory that is sourced by your
+shell startup files (for example `~/.bash_completion.d`) and source it from
+`~/.bashrc`:
+
+```sh
+mkdir -p ~/.bash_completion.d
+node tools/compliance-cli completion bash > ~/.bash_completion.d/compliance-cli
+echo 'source ~/.bash_completion.d/compliance-cli' >> ~/.bashrc
+```
+
+Open a new shell (or `source ~/.bashrc`) to pick up the completion.
+
+### zsh
+
+Write the completion script to a directory on your `$fpath` (for example
+`~/.zsh/completions`), then run `compinit`:
+
+```sh
+mkdir -p ~/.zsh/completions
+node tools/compliance-cli completion zsh > ~/.zsh/completions/_compliance-cli
+```
+
+Make sure the directory is on `$fpath` before `compinit` runs in `~/.zshrc`:
+
+```zsh
+fpath=(~/.zsh/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Open a new shell (or run `compinit` again) to pick up the completion.
