@@ -22,7 +22,7 @@
  */
 
 import { createServer, type Server } from "node:http";
-import type { ComplianceDb } from "./db.js";
+import type { Storage } from "./storage.js";
 
 export interface HealthServerOptions {
   /** TCP port to listen on. Default: 8080 */
@@ -47,7 +47,7 @@ export class HealthServer {
   private lastPollAt: Date | null = null;
 
   constructor(
-    private readonly db: ComplianceDb,
+    private readonly db: Storage,
     private readonly options: HealthServerOptions = {}
   ) {
     this.server = createServer((req, res) => {
@@ -62,22 +62,32 @@ export class HealthServer {
       }
 
       if (url === "/status") {
-        const lastLedger = this.db.getLastIndexedLedger();
-        const payload: StatusPayload = {
-          ok: this.lastPollAt !== null,
-          lastIndexedLedger: lastLedger > 0 ? lastLedger : null,
-          lastPollAt: this.lastPollAt?.toISOString() ?? null,
-          now: new Date().toISOString(),
-        };
-        res.setHeader("content-type", "application/json");
-        res.writeHead(200);
-        res.end(JSON.stringify(payload));
+        void this.handleStatus(res);
         return;
       }
 
       res.writeHead(404);
       res.end("Not found");
     });
+  }
+
+  private async handleStatus(res: import("node:http").ServerResponse): Promise<void> {
+    try {
+      const lastLedger = await this.db.getLastIndexedLedger();
+      const payload: StatusPayload = {
+        ok: this.lastPollAt !== null,
+        lastIndexedLedger: lastLedger > 0 ? lastLedger : null,
+        lastPollAt: this.lastPollAt?.toISOString() ?? null,
+        now: new Date().toISOString(),
+      };
+      res.setHeader("content-type", "application/json");
+      res.writeHead(200);
+      res.end(JSON.stringify(payload));
+    } catch (err) {
+      res.setHeader("content-type", "application/json");
+      res.writeHead(503);
+      res.end(JSON.stringify({ ok: false, error: String(err) }));
+    }
   }
 
   /**

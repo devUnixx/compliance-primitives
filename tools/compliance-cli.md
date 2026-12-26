@@ -31,107 +31,54 @@ node tools/compliance-cli pause unpause --contract jurisdiction
 node tools/compliance-cli check-address GUSER
 ```
 
-## Options
+Use `--config <file>` to select another environment or JSON config file.
+Use `--dry-run` to print the exact Stellar CLI command without submitting it.
 
-| Flag | Description |
-| --- | --- |
-| `--config <file>` | Select another environment or JSON config file. |
-| `--dry-run` | Print the exact Stellar CLI command without submitting it. |
-| `--json` | Emit machine-readable JSON instead of human-readable text. Supported on all read commands (`allowlist list`, `allowlist is-allowed`, `denylist list`, `denylist is-denied`, `jurisdiction list`, `jurisdiction get`, `freeze status`, `pause status`). |
+## Shell completion
 
-## JSON output
-
-When `--json` is passed, the CLI writes a single JSON object to stdout and nothing
-else, so the output can be piped directly into tools such as `jq`. Diagnostics and
-progress messages are written to stderr.
-
-### Success
-
-```json
-{
-  "ok": true,
-  "command": "allowlist list",
-  "network": "testnet",
-  "contract": "C...",
-  "data": ["GUSER1", "GUSER2"]
-}
-```
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `ok` | boolean | Always `true` for a successful invocation. |
-| `command` | string | The subcommand that was executed, e.g. `allowlist list`. |
-| `network` | string | Value of `STELLAR_NETWORK` used for the call. |
-| `contract` | string | Contract ID the call targeted. |
-| `data` | any | Command-specific result: an array for list commands, a boolean for `is-allowed`/`is-denied`, a string or object for `get`/`status`. |
-
-### Dry run
-
-With `--dry-run --json`, no transaction is submitted and the object describes the
-command that would have run:
-
-```json
-{
-  "ok": true,
-  "dryRun": true,
-  "command": "allowlist add",
-  "network": "testnet",
-  "contract": "C...",
-  "args": ["GUSER"],
-  "stellarCommand": "stellar contract invoke --id C... --network testnet --source my-testnet-key -- add --account GUSER"
-}
-```
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `ok` | boolean | `true` when the command was assembled successfully. |
-| `dryRun` | boolean | Always `true` when `--dry-run` is set. |
-| `command` | string | The subcommand that would have been executed. |
-| `network` | string | Value of `STELLAR_NETWORK`. |
-| `contract` | string | Contract ID the call would target. |
-| `args` | array | Positional arguments passed to the subcommand. |
-| `stellarCommand` | string | The exact `stellar contract invoke` command line. |
-
-### Error
-
-On failure the CLI exits with a non-zero status and still writes a single JSON
-object to stdout:
-
-```json
-{
-  "ok": false,
-  "command": "allowlist add",
-  "error": {
-    "code": "MISSING_CONFIG",
-    "message": "ALLOWLIST_CONTRACT_ID is not set"
-  }
-}
-```
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `ok` | boolean | Always `false` on error. |
-| `command` | string | The subcommand that failed. |
-| `error.code` | string | Stable machine-readable error code, e.g. `MISSING_CONFIG`, `INVALID_ARGUMENT`, `STELLAR_CLI_FAILED`. |
-| `error.message` | string | Human-readable description of the failure. |
-
-## Scripting with `jq`
+The `completion <shell>` subcommand prints a completion script for `bash` or `zsh`
+to stdout. It does not require a config file or network access.
 
 ```sh
-# List allowlisted accounts, one per line
-node tools/compliance-cli allowlist list --json | jq -r '.data[]'
+node tools/compliance-cli completion bash
+node tools/compliance-cli completion zsh
+```
 
-# Check whether an account is allowed and branch on the result
-if node tools/compliance-cli allowlist is-allowed GUSER --json | jq -e '.data == true' > /dev/null; then
-  echo "allowed"
-else
-  echo "not allowed"
-fi
+### bash
 
-# Inspect the command that a dry run would submit
-node tools/compliance-cli freeze freeze GUSER --contract allowlist --dry-run --json \
-  | jq -r '.stellarCommand'
+Load the completion into the current shell:
 
-# Surface errors from a script
-node tools/compliance-cli denylist list --json \
-  | jq -e 'if .ok then .data else error(.error.message) end'
+```sh
+source <(node tools/compliance-cli completion bash)
+```
+
+To install it permanently, write the script to a directory that is sourced by your
+shell startup files (for example `~/.bash_completion.d`) and source it from
+`~/.bashrc`:
+
+```sh
+mkdir -p ~/.bash_completion.d
+node tools/compliance-cli completion bash > ~/.bash_completion.d/compliance-cli
+echo 'source ~/.bash_completion.d/compliance-cli' >> ~/.bashrc
+```
+
+Open a new shell (or `source ~/.bashrc`) to pick up the completion.
+
+### zsh
+
+Write the completion script to a directory on your `$fpath` (for example
+`~/.zsh/completions`), then run `compinit`:
+
+```sh
+mkdir -p ~/.zsh/completions
+node tools/compliance-cli completion zsh > ~/.zsh/completions/_compliance-cli
+```
+
+Make sure the directory is on `$fpath` before `compinit` runs in `~/.zshrc`:
+
+```zsh
+fpath=(~/.zsh/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Open a new shell (or run `compinit` again) to pick up the completion.

@@ -78,6 +78,7 @@
 import fs from "node:fs";
 import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic } from "sql.js";
+import type { Storage } from "./storage.js";
 
 /** Escape a single CSV field per RFC 4180; null/undefined become empty. */
 function escapeCsvField(value: unknown): string {
@@ -154,7 +155,10 @@ async function getSql(): Promise<SqlJsStatic> {
   return SQL;
 }
 
-export class ComplianceDb {
+/**
+ * SQLite-backed Storage implementation (sql.js, in-memory + flush to disk).
+ */
+export class SqliteStorage implements Storage {
   private db!: Database;
   private dbPath: string;
 
@@ -162,9 +166,9 @@ export class ComplianceDb {
     this.dbPath = dbPath;
   }
 
-  static async open(dbPath: string): Promise<ComplianceDb> {
+  static async open(dbPath: string): Promise<SqliteStorage> {
     const sql = await getSql();
-    const inst = new ComplianceDb(dbPath);
+    const inst = new SqliteStorage(dbPath);
 
     if (fs.existsSync(dbPath)) {
       const data = fs.readFileSync(dbPath);
@@ -663,3 +667,12 @@ export class ComplianceDb {
     this.db.close();
   }
 }
+
+/**
+ * Backwards-compatible alias for the SQLite storage backend.
+ *
+ * Existing callers and tests that import `ComplianceDb` continue to work
+ * unchanged; new code should depend on the `Storage` interface instead.
+ */
+export const ComplianceDb = SqliteStorage;
+export type ComplianceDb = SqliteStorage;
