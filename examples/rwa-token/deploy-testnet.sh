@@ -6,10 +6,14 @@
 # testnet reset by re-running this script and updating TESTNET.md.
 #
 # Usage:
-#   STELLAR_SOURCE=<identity> ./deploy-testnet.sh
+#   STELLAR_SOURCE=<identity> ./deploy-testnet.sh [--network <testnet|futurenet|local>]
 #
-# Optional:
-#   STELLAR_NETWORK=testnet      (default)
+# Options:
+#   --network <name>             Target network: testnet (default), futurenet, or local
+#   -h, --help                   Show this help text
+#
+# Optional environment variables:
+#   STELLAR_NETWORK=testnet      Default network if --network is not passed
 #   ALLOWED_CODES='["US","CA"]'  — JSON array passed to rwa-token initialize
 #
 set -euo pipefail
@@ -19,9 +23,71 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "$REPO_ROOT"
 
+usage() {
+  cat <<'USAGE'
+Usage: deploy-testnet.sh [--network <testnet|futurenet|local>]
+
+Build and deploy the full RWA reference stack.
+
+Options:
+  --network <name>   Target network: testnet (default), futurenet, or local
+  -h, --help         Show this help text
+
+Environment:
+  STELLAR_SOURCE     Stellar identity used as source (default: default)
+  STELLAR_NETWORK    Default network when --network is not passed (default: testnet)
+  ALLOWED_CODES      JSON array passed to rwa-token initialize
+USAGE
+}
+
 SOURCE_IDENTITY="${STELLAR_SOURCE:-default}"
 NETWORK="${STELLAR_NETWORK:-testnet}"
 ALLOWED_CODES="${ALLOWED_CODES:-[\"US\",\"CA\"]}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --network)
+      if [ "$#" -lt 2 ]; then
+        echo "error: --network requires a value (testnet, futurenet, or local)" >&2
+        exit 1
+      fi
+      NETWORK="$2"
+      shift 2
+      ;;
+    --network=*)
+      NETWORK="${1#--network=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$NETWORK" in
+  testnet)
+    RPC_URL="${STELLAR_RPC_URL:-https://soroban-testnet.stellar.org}"
+    NETWORK_PASSPHRASE="${STELLAR_NETWORK_PASSPHRASE:-Test SDF Network ; September 2015}"
+    ;;
+  futurenet)
+    RPC_URL="${STELLAR_RPC_URL:-https://rpc-futurenet.stellar.org}"
+    NETWORK_PASSPHRASE="${STELLAR_NETWORK_PASSPHRASE:-Test SDF Future Network ; October 2022}"
+    ;;
+  local)
+    RPC_URL="${STELLAR_RPC_URL:-http://localhost:8000/soroban/rpc}"
+    NETWORK_PASSPHRASE="${STELLAR_NETWORK_PASSPHRASE:-Standalone Network ; February 2017}"
+    ;;
+  *)
+    echo "error: unsupported network '$NETWORK' (expected: testnet, futurenet, or local)" >&2
+    exit 1
+    ;;
+esac
 
 need_wasm() {
   local path="$1"
@@ -38,7 +104,8 @@ deploy_one() {
   stellar contract deploy \
     --wasm "$wasm" \
     --source "$SOURCE_IDENTITY" \
-    --network "$NETWORK"
+    --rpc-url "$RPC_URL" \
+    --network-passphrase "$NETWORK_PASSPHRASE"
 }
 
 echo "==> Building workspace contracts to wasm..."
@@ -66,7 +133,8 @@ echo "==> Initializing allowlist-token..."
 stellar contract invoke \
   --id "$ALLOWLIST_ID" \
   --source "$SOURCE_IDENTITY" \
-  --network "$NETWORK" \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$NETWORK_PASSPHRASE" \
   -- \
   initialize \
   --admin "$ISSUER" \
@@ -76,7 +144,8 @@ echo "==> Initializing denylist-gate..."
 stellar contract invoke \
   --id "$GATE_ID" \
   --source "$SOURCE_IDENTITY" \
-  --network "$NETWORK" \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$NETWORK_PASSPHRASE" \
   -- \
   initialize \
   --admin "$ISSUER"
@@ -85,7 +154,8 @@ echo "==> Initializing jurisdiction-flag..."
 stellar contract invoke \
   --id "$JURISDICTION_ID" \
   --source "$SOURCE_IDENTITY" \
-  --network "$NETWORK" \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$NETWORK_PASSPHRASE" \
   -- \
   initialize \
   --issuer "$ISSUER"
@@ -94,7 +164,8 @@ echo "==> Initializing rwa-token..."
 stellar contract invoke \
   --id "$RWA_ID" \
   --source "$SOURCE_IDENTITY" \
-  --network "$NETWORK" \
+  --rpc-url "$RPC_URL" \
+  --network-passphrase "$NETWORK_PASSPHRASE" \
   -- \
   initialize \
   --allowlist "$ALLOWLIST_ID" \
@@ -105,8 +176,9 @@ stellar contract invoke \
 cat <<EOF
 
 ============================================================
-RWA testnet reference deployment ($NETWORK)
+RWA reference deployment ($NETWORK)
 ============================================================
+RPC URL:            $RPC_URL
 Issuer / admin:     $ISSUER
 allowlist-token:    $ALLOWLIST_ID
 denylist-gate:      $GATE_ID
@@ -114,5 +186,10 @@ jurisdiction-flag:  $JURISDICTION_ID
 rwa-token:          $RWA_ID
 allowed_codes:      $ALLOWED_CODES
 ============================================================
-Copy these IDs into examples/rwa-token/TESTNET.md after deploy.
 EOF
+
+if [ "$NETWORK" = "testnet" ]; then
+  echo "Copy these IDs into examples/rwa-token/TESTNET.md after deploy."
+else
+  echo "Deployment complete on $NETWORK. Record these IDs wherever your $NETWORK environment is documented."
+fi

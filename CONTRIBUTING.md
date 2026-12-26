@@ -33,6 +33,10 @@ For details on how issues are triaged, labeled, and prioritized, see
    ```
    This rebuilds all contracts to wasm and extracts each contract's Soroban
    XDR interface spec into `docs/interfaces/`.  Commit the updated files.
+
+   If you are adding a new check kind to `policy-engine`, follow the
+   step-by-step guide in
+   [`docs/adding-a-check-kind.md`](./docs/adding-a-check-kind.md).
 6. **If you've bumped the workspace version in `Cargo.toml`**, add a corresponding entry to `CHANGELOG.md`. CI enforces this via `./scripts/check-changelog.sh`, which ensures every version bump is accompanied by a changelog entry.
 
    `CHANGELOG.md` is organized **per contract**: each contract crate has its
@@ -182,6 +186,56 @@ loop to print the operation sequence and state at the point of failure.
   `contracts/policy-engine`. Do not attempt to "simplify" these wrapper
   structs back into named-field variants without first verifying that the
   pinned SDK version supports them.
+
+### View function naming
+
+All public **read-only state accessors** must be named `get_<field>()`
+(e.g. `get_admin()`, `get_circuit_breaker()`, `get_paused_since()`), not
+bare nouns. This applies to any function whose only job is to return a
+stored value without mutating state.
+
+Rationale:
+
+- It matches the existing `get_admin()` accessors across the workspace, so
+  contributors don't have to guess which style a given contract uses.
+- The `get_` prefix makes the read-only nature obvious at the call site and
+  clearly distinguishes accessors from mutating entry points (e.g.
+  `set_admin()`, `pause()`, `unpause()`).
+- It keeps generated interface docs and client bindings predictable.
+
+Before/after examples:
+
+```rust
+// Before
+pub fn circuit_breaker(env: Env) -> bool { ... }
+pub fn paused_since(env: Env) -> Option<u64> { ... }
+pub fn pause_reason(env: Env) -> Option<Symbol> { ... }
+
+// After
+pub fn get_circuit_breaker(env: Env) -> bool { ... }
+pub fn get_paused_since(env: Env) -> Option<u64> { ... }
+pub fn get_pause_reason(env: Env) -> Option<Symbol> { ... }
+```
+
+Functions that compute or check something rather than simply returning a
+stored field (e.g. `is_paused()`, `check()`, `can_transfer()`) are not
+covered by this convention and keep their existing names.
+
+**Follow-up renames.** Existing functions that predate this convention are
+listed below. These renames are tracked separately (see the follow-up
+issue) and are *not* part of unrelated PRs:
+
+- `circuit_breaker()` -> `get_circuit_breaker()`
+- `paused_since()` -> `get_paused_since()`
+- `pause_reason()` -> `get_pause_reason()`
+- `entry_count()` -> `get_entry_count()`
+- `metadata()` -> `get_metadata()`
+
+Renames must not break cross-contract interfaces without a version bump:
+if another contract in the workspace calls the old name, update the caller
+in the same PR, regenerate the docs interfaces
+(`./scripts/regenerate-docs.sh`), and add a `CHANGELOG.md` entry noting the
+breaking change.
 
 ## Verifying reproducible builds
 

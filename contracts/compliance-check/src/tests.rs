@@ -35,7 +35,8 @@ use denylist_gate::{DenylistGate, DenylistGateClient};
 use jurisdiction_flag::{JurisdictionFlag, JurisdictionFlagClient};
 
 use crate::{
-    CODE_ALLOWED, CODE_DENYLISTED, CODE_NOT_ALLOWLISTED, CODE_NO_JURISDICTION, INTERFACE_VERSION,
+    CheckResult, ComplianceCheck, MockComplianceCheck, CODE_ALLOWED, CODE_DENYLISTED,
+    CODE_NOT_ALLOWLISTED, CODE_NO_JURISDICTION, INTERFACE_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -300,6 +301,20 @@ fn test_jurisdiction_flag_is_not_compliant_with_no_jurisdiction() {
 // Cross-contract generic composition: the whole point of the trait
 // ---------------------------------------------------------------------------
 
+/// Generic helper bounded by `ComplianceCheck`: works for any implementer,
+/// including the reference mock.
+fn assert_compliant_generic<C: ComplianceCheck>(
+    checker: &C,
+    env: &Env,
+    address: &Address,
+    expected_code: u32,
+) -> CheckResult {
+    let result = checker.is_compliant(env, address);
+    assert!(result.allowed, "expected is_compliant to allow");
+    assert_eq!(result.code, expected_code);
+    result
+}
+
 /// Demonstrate that a single generic function can call is_compliant on all
 /// three contracts without knowing which one it is talking to.  This test
 /// is the primary evidence that the trait enables polymorphic composition.
@@ -336,6 +351,20 @@ fn test_all_three_contracts_implement_is_compliant_polymorphically() {
     let jurisdiction_result = s.jurisdiction.is_compliant(&bob);
     assert!(!jurisdiction_result.allowed);
     assert_eq!(jurisdiction_result.code, CODE_NO_JURISDICTION);
+
+    // The reference mock must behave identically through the same generic
+    // helper, in both allowed and denied configurations.
+    let allowed_mock = MockComplianceCheck::new(&env, true, CODE_ALLOWED);
+    let allowed_result = assert_compliant_generic(&allowed_mock, &env, &alice, CODE_ALLOWED);
+    assert!(allowed_result.allowed);
+    assert_eq!(allowed_result.code, CODE_ALLOWED);
+    assert_eq!(allowed_mock.interface_version(&env), INTERFACE_VERSION);
+
+    let denied_mock = MockComplianceCheck::new(&env, false, CODE_DENYLISTED);
+    let denied_result = denied_mock.is_compliant(&env, &bob);
+    assert!(!denied_result.allowed);
+    assert_eq!(denied_result.code, CODE_DENYLISTED);
+    assert_eq!(denied_mock.interface_version(&env), INTERFACE_VERSION);
 }
 
 // ---------------------------------------------------------------------------
@@ -363,4 +392,82 @@ fn test_caller_rejects_mismatched_interface_version() {
     assert!(is_compatible(INTERFACE_VERSION));
     assert!(!is_compatible(INTERFACE_VERSION.wrapping_add(1)));
     assert!(!is_compatible(INTERFACE_VERSION.wrapping_sub(1)));
+}
+
+// ---------------------------------------------------------------------------
+// Re-initialization matrix: a second `initialize` must fail everywhere
+// ---------------------------------------------------------------------------
+
+/// Re-calling `initialize` on `allowlist-token` must fail.
+#[test]
+#[should_panic]
+fn test_allowlist_token_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_admin = Address::generate(&env);
+    let new_token = Address::generate(&env);
+    s.allowlist.initialize(&new_admin, &new_token);
+}
+
+/// Re-calling `initialize` on `denylist-gate` must fail.
+#[test]
+#[should_panic]
+fn test_denylist_gate_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_admin = Address::generate(&env);
+    s.denylist.initialize(&new_admin);
+}
+
+/// Re-calling `initialize` on `jurisdiction-flag` must fail.
+#[test]
+#[should_panic]
+fn test_jurisdiction_flag_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_issuer = Address::generate(&env);
+    s.jurisdiction.initialize(&new_issuer);
+}
+
+// ---------------------------------------------------------------------------
+// Upgrade entry points: non-admin callers must be rejected
+// ---------------------------------------------------------------------------
+
+/// A non-admin caller must not be able to upgrade `allowlist-token`.
+#[test]
+#[should_panic]
+fn test_allowlist_token_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.allowlist.upgrade(&attacker, &new_wasm_hash);
+}
+
+/// A non-admin caller must not be able to upgrade `denylist-gate`.
+#[test]
+#[should_panic]
+fn test_denylist_gate_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.denylist.upgrade(&attacker, &new_wasm_hash);
+}
+
+/// A non-issuer caller must not be able to upgrade `jurisdiction-flag`.
+#[test]
+#[should_panic]
+fn test_jurisdiction_flag_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.jurisdiction.upgrade(&attacker, &new_wasm_hash);
 }

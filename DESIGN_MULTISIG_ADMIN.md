@@ -220,6 +220,74 @@ pub enum Error {
    - If signer list changes mid-operation, operation fails
    - Clients should detect this and restart with updated signer set
 
+## Execution Delay and ETA
+
+### Execution Delay Semantics
+
+Proposals do not execute the instant they reach their weighted approval threshold. Instead, each proposal carries an `execution_delay` measured in **ledgers** (not seconds), which is applied *after* the proposal reaches its weighted threshold:
+
+```
+executable_after = approval_ledger + execution_delay
+```
+
+- `approval_ledger` is the ledger sequence number at which the proposal's accumulated weight first met or exceeded the configured threshold.
+- `execution_delay` is a non-negative `u32` ledger count stored with the proposal (or taken from the contract's default delay when the proposal does not specify one).
+- The delay is **not** counted from proposal creation. A proposal that takes many ledgers to gather approvals still only waits `execution_delay` ledgers after the final approving signature lands.
+- While `current_ledger < executable_after`, execution attempts fail with the "not yet executable" error. At `current_ledger >= executable_after` the proposal may be executed by any authorized caller.
+- Ledgers are the only clock used. There is no wall-clock component, so semantics are deterministic and reproducible across replays.
+
+### `get_proposal_eta` Calculation
+
+`get_proposal_eta(proposal_id)` returns the earliest ledger at which the proposal can be executed, or `None` if no ETA can be computed yet.
+
+```
+fn get_proposal_eta(env, proposal_id) -> Option<u32>:
+    proposal = load(proposal_id)            // error if unknown id
+    if proposal.approval_ledger is None:
+        return None                         // threshold not yet reached
+    return Some(proposal.approval_ledger + proposal.execution_delay)
+```
+
+Notes on the formula:
+
+- The function is **pure and read-only**: it performs no state writes and does not require authorization.
+- It returns the *earliest* executable ledger, not a guarantee that execution will happen then. Execution still requires a caller to submit the transaction.
+- The result is stable once the threshold is reached; it never moves earlier or later afterwards (unless the proposal is cancelled, in which case the proposal is removed and the lookup fails).
+- Callers should compare the returned value against the current ledger sequence to decide whether to submit an execute transaction now or wait.
+
+### Edge Cases
+
+| Case | Behaviour |
+| --- | --- |
+| **Zero delay** (`execution_delay == 0`) | `executable_after == approval_ledger`. The proposal is executable in the same ledger in which the threshold was reached. `get_proposal_eta` returns `approval_ledger`. |
+| **ETA already in the past** (`current_ledger > executable_after`) | The proposal is immediately executable. `get_proposal_eta` still returns the original `executable_after` value (it is a fixed timestamp, not a countdown); clients should treat any value `<= current_ledger` as "ready now". |
+| **Threshold never reached** (`approval_ledger is None`) | `get_proposal_eta` returns `None`. No ETA exists because the delay clock has not started. |
+| **Proposal cancelled / executed / unknown id** | The proposal record no longer exists; the lookup fails with the standard "proposal not found" error rather than returning `None`. |
+| **Delay changed after approval** | The delay captured at approval time is used; later changes to the contract default do not retroactively alter an existing proposal's ETA. |
+| **Overflow** | `approval_ledger + execution_delay` is computed with checked arithmetic; an overflow is rejected at proposal creation time by bounding `execution_delay`. |
+
+### Example Timeline
+
+Assume a 2-of-3 multisig with `execution_delay = 10` ledgers.
+
+```
+Ledger 100: Signer A approves proposal #7
+            weight = 1/2  -> threshold not met, approval_ledger = None
+            get_proposal_eta(#7) = None
+
+Ledger 104: Signer B approves proposal #7
+            weight = 2/2  -> threshold met, approval_ledger = 104
+            executable_after = 104 + 10 = 114
+            get_proposal_eta(#7) = Some(114)
+
+Ledger 105: execute(#7) -> ERROR: not yet executable (105 < 114)
+
+Ledger 114: execute(#7) -> SUCCESS (114 >= 114)
+            get_proposal_eta(#7) = Some(114)   // unchanged, now in the past
+```
+
+With `execution_delay = 0`, the same flow would make proposal #7 executable at ledger 104, the same ledger in which Signer B approved it.
+
 ## Future Enhancements
 
 1. **Time-based Delays**: Add timelock after threshold met

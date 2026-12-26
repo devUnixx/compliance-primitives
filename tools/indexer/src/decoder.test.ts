@@ -401,3 +401,38 @@ test("decodes multisig-admin signer and threshold events", () => {
   assert.equal(authApproved!.validCount, 3);
   assert.equal(authApproved!.newThreshold, 2);
 });
+
+test("decodes audit-log WriterAdded and WriterRemoved events", () => {
+  const writerAdded = decodeEvent(buildNamedEventRaw(
+    "writer_added",
+    [xdrAccountAddress(SUBJECT_KEY)],
+    xdrMap([])
+  ));
+  assert.notEqual(writerAdded, null, "should decode WriterAdded");
+  assert.equal(writerAdded!.eventType, "WriterAdded");
+  assert.match(writerAdded!.address!, /^G/, "writer address should be a G-address");
+  assert.equal(writerAdded!.addressTo, null);
+  assert.equal(writerAdded!.amount, null);
+  assert.equal(writerAdded!.jurisdiction, null);
+  assert.equal(writerAdded!.detail, null);
+  assert.equal(writerAdded!.ledgerSequence, 1234);
+
+  const writerRemoved = decodeEvent(buildNamedEventRaw(
+    "writer_removed",
+    [xdrAccountAddress(SOURCE_KEY)],
+    xdrMap([])
+  ));
+  assert.notEqual(writerRemoved, null, "should decode WriterRemoved");
+  assert.equal(writerRemoved!.eventType, "WriterRemoved");
+  assert.match(writerRemoved!.address!, /^G/, "writer address should be a G-address");
+  assert.notEqual(
+    writerRemoved!.address,
+    writerAdded!.address,
+    "distinct writer keys should decode to distinct addresses"
+  );
+  assert.equal(writerRemoved!.addressTo, null);
+  assert.equal(writerRemoved!.amount, null);
+  assert.equal(writerRemoved!.jurisdiction, null);
+  assert.equal(writerRemoved!.detail, null);
+  assert.equal(writerRemoved!.ledgerSequence, 1234);
+});

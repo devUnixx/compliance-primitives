@@ -17,7 +17,7 @@
 //! a pause happened (via [`env.ledger().timestamp()`]) and an optional
 //! **reason string** supplied by the caller.  Both are stored in instance
 //! storage under their own [`DataKey`] variants and are readable at any time
-//! via [`paused_since`] and [`pause_reason`].
+//! via [`get_paused_since`] and [`get_pause_reason`].
 //!
 //! Consuming contracts that only need the basic boolean gate do not have to
 //! call the new helpers at all — [`pause`] continues to work without a reason,
@@ -156,7 +156,28 @@ enum DataKey {
     Pauser,
 }
 
-///Feature-level pause scope (#805). A global pause overrides every scope.
+/// Feature-level pause scope (#805).
+///
+/// A scope identifies a category of operations that can be paused
+/// independently of the global pause flag, so an incident affecting one
+/// feature (e.g. minting) does not have to halt the whole contract.
+///
+/// **Global pause overrides every scope**: while [`is_paused`] returns `true`,
+/// every scope is treated as paused regardless of whether it was individually
+/// paused via [`pause_scope`]. Scoped pauses are stored in instance storage
+/// under [`DataKey::PausedScopes`] and are cleared by [`unpause`] as well as by
+/// [`unpause_scope`] for the individual scope.
+///
+/// # Example
+///
+/// ```ignore
+/// use pausable::PauseScope;
+///
+/// pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+///     pausable::require_not_paused_scope_or(&env, PauseScope::Mint, Error::Paused)?;
+///     // ... mint logic ...
+/// }
+/// ```
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseScope {
@@ -178,6 +199,10 @@ fn active_scopes(env: &Env) -> soroban_sdk::Vec<PauseScope> {
 }
 
 /// Pause a single feature while other features remain operational.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn pause_scope(env: &Env, scope: PauseScope) {
     let mut scopes = active_scopes(env);
     if !scopes.contains(scope) {
@@ -187,6 +212,10 @@ pub fn pause_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Resume a previously paused feature. The global pause is unaffected.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn unpause_scope(env: &Env, scope: PauseScope) {
     let scopes = active_scopes(env);
     let mut remaining = soroban_sdk::Vec::new(env);
@@ -204,13 +233,26 @@ pub fn unpause_scope(env: &Env, scope: PauseScope) {
 
 /// Returns `true` when the contract is globally paused or `scope` is paused.
 ///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] to query.
+///
+/// # Semantics
+///
 /// A global pause overrides every scope, so callers guarding a specific
 /// feature with [`require_not_paused_scope`] also stop during a full stop.
+#[must_use]
 pub fn is_paused_scope(env: &Env, scope: PauseScope) -> bool {
     is_paused(env) || active_scopes(env).contains(scope)
 }
 
 /// Panic if the contract is globally paused or `scope` is paused.
+///
+/// # Panics
+///
+/// Panics with `"contract is paused"` when the contract is globally paused or
+/// `scope` is paused.
 pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
     if is_paused_scope(env, scope) {
         panic!("contract is paused");
@@ -218,6 +260,11 @@ pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Return `Err(err)` if the contract is globally paused or `scope` is paused.
+///
+/// # Errors
+///
+/// Returns `Err(err)` when the contract is globally paused or `scope` is
+/// paused.
 pub fn require_not_paused_scope_or<E>(env: &Env, scope: PauseScope, err: E) -> Result<(), E> {
     if is_paused_scope(env, scope) {
         Err(err)
@@ -230,6 +277,7 @@ pub fn require_not_paused_scope_or<E>(env: &Env, scope: PauseScope, err: E) -> R
 ///
 /// Defaults to `false` when no pause flag has been stored yet, so a freshly
 /// initialized contract starts in the active (unpaused) state.
+#[must_use]
 pub fn is_paused(env: &Env) -> bool {
     let paused: bool = env
         .storage()
@@ -253,6 +301,10 @@ pub fn is_paused(env: &Env) -> bool {
 /// set to their existing values.
 ///
 /// To also record a reason string, call [`pause_with_reason`] instead.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn pause(env: &Env) {
     if !is_paused(env) {
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -270,6 +322,10 @@ pub fn pause(env: &Env) {
 ///
 /// If `reason` is `None`, any previously stored reason is left untouched (or
 /// absent).
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn pause_with_reason(env: &Env, reason: Option<String>) {
     if !is_paused(env) {
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -289,6 +345,10 @@ pub fn pause_with_reason(env: &Env, reason: Option<String>) {
 /// keys as [`pause`]; `is_paused` returns `false` once `now >= until` without
 /// requiring an explicit [`unpause`] call. Passing `until` at or before the
 /// current ledger timestamp is equivalent to not pausing at all.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn pause_until(env: &Env, until: u64) {
     if env.ledger().timestamp() >= until {
         return;
@@ -301,11 +361,13 @@ pub fn pause_until(env: &Env, until: u64) {
 }
 
 /// Returns the ledger timestamp at which an automatic pause expires.
-pub fn pause_until_at(env: &Env) -> Option<u64> {
+#[must_use]
+pub fn get_pause_until_at(env: &Env) -> Option<u64> {
     env.storage().instance().get(&DataKey::PauseUntil)
 }
 
 /// Returns the configured pauser address, or `None` if no pauser role is set.
+#[must_use]
 pub fn get_pauser(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::Pauser)
 }
@@ -318,6 +380,10 @@ pub fn get_pauser(env: &Env) -> Option<Address> {
 ///
 /// Emits a [`PauserChanged`] event. Overwrites any previously configured
 /// pauser.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn set_pauser(env: &Env, pauser: &Address) {
     env.storage().instance().set(&DataKey::Pauser, pauser);
     env.events().publish(
@@ -334,6 +400,10 @@ pub fn set_pauser(env: &Env, pauser: &Address) {
 /// calling this helper.
 ///
 /// Emits a [`PauserChanged`] event with `pauser: None`.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn clear_pauser(env: &Env) {
     env.storage().instance().remove(&DataKey::Pauser);
     env.events()
@@ -348,6 +418,11 @@ pub fn clear_pauser(env: &Env) {
 ///
 /// Unpausing is intentionally **not** covered by this helper — [`unpause`]
 /// remains admin-only so a hot pauser key can never resume the contract.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
+#[must_use]
 pub fn pause_authorized(env: &Env, caller: &Address, admin: &Address) -> bool {
     let is_admin = caller == admin;
     let is_pauser = match get_pauser(env) {
@@ -370,6 +445,10 @@ pub fn pause_authorized(env: &Env, caller: &Address, admin: &Address) -> bool {
 /// Calling this when not paused is a no-op — the flag remains cleared.
 ///
 /// **Admin-only**: the pauser role cannot unpause.
+///
+/// # Panics
+///
+/// Panics if the instance storage cannot be written.
 pub fn unpause(env: &Env) {
     env.storage().instance().set(&DataKey::Paused, &false);
     env.storage().instance().remove(&DataKey::PausedSince);
@@ -388,11 +467,12 @@ pub fn unpause(env: &Env) {
 /// # Example
 ///
 /// ```ignore
-/// if let Some(since) = pausable::paused_since(&env) {
+/// if let Some(since) = pausable::get_paused_since(&env) {
 ///     // contract has been paused since ledger timestamp `since`
 /// }
 /// ```
-pub fn paused_since(env: &Env) -> Option<u64> {
+#[must_use]
+pub fn get_paused_since(env: &Env) -> Option<u64> {
     if !is_paused(env) {
         return None;
     }
@@ -404,7 +484,8 @@ pub fn paused_since(env: &Env) -> Option<u64> {
 /// is not currently paused.
 ///
 /// This value is cleared automatically when [`unpause`] is called.
-pub fn pause_reason(env: &Env) -> Option<String> {
+#[must_use]
+pub fn get_pause_reason(env: &Env) -> Option<String> {
     if !is_paused(env) {
         return None;
     }
@@ -422,6 +503,10 @@ pub fn pause_reason(env: &Env) -> Option<String> {
 ///     // ...
 /// }
 /// ```
+///
+/// # Panics
+///
+/// Panics with `"contract is paused"` when the contract is paused.
 pub fn require_not_paused(env: &Env) {
     if is_paused(env) {
         panic!("contract is paused");
@@ -440,6 +525,10 @@ pub fn require_not_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+///
+/// # Errors
+///
+/// Returns `Err(err)` when the contract is paused.
 pub fn require_not_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if is_paused(env) {
         Err(err)
@@ -464,6 +553,10 @@ pub fn require_not_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
 ///     // ... recovery logic ...
 /// }
 /// ```
+///
+/// # Panics
+///
+/// Panics with `"contract is not paused"` when the contract is not paused.
 pub fn require_paused(env: &Env) {
     if !is_paused(env) {
         panic!("contract is not paused");
@@ -482,6 +575,10 @@ pub fn require_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+///
+/// # Errors
+///
+/// Returns `Err(err)` when the contract is not paused.
 pub fn require_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if !is_paused(env) {
         Err(err)

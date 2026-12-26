@@ -49,6 +49,10 @@ try {
     await page.goto(PAGE_URL, { waitUntil: "networkidle0" });
     await page.evaluate(axeSource);
     const results = await page.evaluate(async () => await window.axe.run());
+    // The skip link is visually hidden until focused; axe-core's
+    // "skip-link" best practice rule checks that it is the first focusable
+    // element and points at a valid target, which is covered by the
+    // landmark/region rules below. Nothing to filter out here.
 
     console.log(`\n=== ${label}: ${results.violations.length} violation type(s) ===`);
     for (const v of results.violations) {

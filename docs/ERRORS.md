@@ -12,6 +12,43 @@ instead:
 Each entry lists the numeric discriminant, the variant name, and the
 variant's doc comment (if any).
 
+## Stable discriminants
+
+The numeric discriminants below are part of the public ABI of each
+contract: clients, indexers and off-chain tooling match on the raw
+`u32` error code returned by the contract. **Discriminants must never be
+renumbered, reused or removed.** New errors may only be appended with
+the next unused code.
+
+Every `#[contracterror]` enum is checked in CI by
+`scripts/check-contracterror-discriminants.py`, which fails the build if
+a variant's discriminant changes, a variant is removed, or a new variant
+is inserted before existing ones. If you need to change an enum, update
+the table below in the same commit and explain the change in the PR.
+
+| Enum | Source | Variants | Discriminant range |
+|------|--------|----------|--------------------|
+| `Error` (allowlist-token) | `contracts/allowlist-token/src/lib.rs` | 18 | 1–18 |
+| `Error` (audit-log) | `contracts/audit-log/src/lib.rs` | 10 | 1–10 |
+| `Error` (circuit-breaker) | `contracts/circuit-breaker/src/lib.rs` | 6 | 1–6 |
+| `Error` (compliance-aggregator) | `contracts/compliance-aggregator/src/lib.rs` | 8 | 1–8 |
+| `Error` (denylist-gate) | `contracts/denylist-gate/src/lib.rs` | 19 | 1–19 |
+| `Error` (jurisdiction-flag) | `contracts/jurisdiction-flag/src/lib.rs` | 14 | 1–14 |
+| `Error` (multisig-admin) | `contracts/multisig-admin/src/lib.rs` | 17 | 1–17 |
+| `Error` (policy-engine) | `contracts/policy-engine/src/lib.rs` | 13 | 1–13 |
+| `Error` (circuit-breaker-consumer) | `examples/circuit-breaker-consumer/src/lib.rs` | 4 | 1–4 |
+| `Error` (circuit-breaker-policy-engine) | `examples/circuit-breaker-policy-engine/src/lib.rs` | 2 | 1–2 |
+| `Error` (denylist-gate-consumer) | `examples/denylist-gate-consumer/src/lib.rs` | 5 | 1–5 |
+| `Error` (denylist-gate-sep41) | `examples/denylist-gate-sep41/src/lib.rs` | 6 | 1–6 |
+| `Error` (jurisdiction-denylist-consumer) | `examples/jurisdiction-denylist-consumer/src/lib.rs` | 5 | 1–5 |
+| `Error` (jurisdiction-flag-consumer) | `examples/jurisdiction-flag-consumer/src/lib.rs` | 4 | 1–4 |
+| `Error` (multisig-aggregator) | `examples/multisig-aggregator/src/lib.rs` | 1 | 1–1 |
+| `Error` (pausable-consumer) | `examples/pausable-consumer/src/lib.rs` | 4 | 1–4 |
+| `Error` (policy-engine-audit) | `examples/policy-engine-audit/src/lib.rs` | 3 | 1–3 |
+| `Error` (rwa-token) | `examples/rwa-token/src/lib.rs` | 7 | 1–7 |
+| `Error` (rwa-token-aggregator) | `examples/rwa-token-aggregator/src/lib.rs` | 9 | 1–9 |
+| `Error` (tokenized-fund) | `examples/tokenized-fund/src/lib.rs` | 6 | 1–6 |
+
 ## Contracts
 
 ### allowlist-token
@@ -38,6 +75,8 @@ Source: `contracts/allowlist-token/src/lib.rs`
 | 16 | `MaxBalanceExceeded` | A transfer would leave the recipient above the global or per-address maximum balance. |
 | 17 | `MaxHoldersReached` | A transfer would add a new holder beyond the configured `MaxHolders`. |
 | 18 | `UpgradeDelayTooShort` | `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`]. |
+| 19 | `MaxHoldersBelowCurrentCount` | `set_max_holders` was called with a cap below the current number of holders. |
+| 20 | `InvalidExpiry` | `renew_allowlist_entry` was called with a `new_until` timestamp that is not in the future. |
 
 ### audit-log
 

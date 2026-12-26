@@ -7,12 +7,15 @@
 # independently so you get the full picture of what's broken in one pass.
 #
 # Usage:
-#   ./scripts/check-all.sh [--test] [--clippy]
+#   ./scripts/check-all.sh [--test] [--clippy] [--events]
 #
 # Options:
 #   --test    Also run `cargo test -p <crate>` for each member.
 #   --clippy  Also run `cargo clippy -p <crate> --all-targets -- -D warnings`
 #             for each member.
+#   --events  Also run the workspace-wide admin-setter event check
+#             (scripts/check-admin-setter-events.sh), which asserts every
+#             admin setter emits an event.
 #
 # Exit codes:
 #   0 — all crates passed every requested check
@@ -25,10 +28,12 @@ cd "$REPO_ROOT" || exit 1
 
 RUN_TEST=0
 RUN_CLIPPY=0
+RUN_EVENTS=0
 for arg in "$@"; do
   case "$arg" in
     --test)   RUN_TEST=1 ;;
     --clippy) RUN_CLIPPY=1 ;;
+    --events) RUN_EVENTS=1 ;;
     *) echo "error: unknown argument '$arg'" >&2; exit 1 ;;
   esac
 done
@@ -72,6 +77,7 @@ echo ""
 declare -A CHECK_RESULT
 declare -A TEST_RESULT
 declare -A CLIPPY_RESULT
+EVENTS_RESULT=""
 
 OVERALL_PASS=1
 
@@ -123,6 +129,16 @@ for member_path in "${MEMBERS[@]}"; do
 done
 
 # ---------------------------------------------------------------------------
+# Workspace-wide admin-setter event check
+# ---------------------------------------------------------------------------
+if [ "$RUN_EVENTS" -eq 1 ]; then
+  echo ""
+  echo "── workspace admin-setter event check"
+  EVENTS_RESULT=$(run_step "workspace" "events" \
+    bash "$REPO_ROOT/scripts/check-admin-setter-events.sh" 2>&1)
+fi
+
+# ---------------------------------------------------------------------------
 # Summary table
 # ---------------------------------------------------------------------------
 echo ""
@@ -130,6 +146,7 @@ echo "┌───────────────────────�
 printf "│ %-20s %-10s" "Crate" "check"
 [ "$RUN_TEST" -eq 1 ]   && printf " %-10s" "test"
 [ "$RUN_CLIPPY" -eq 1 ] && printf " %-10s" "clippy"
+[ "$RUN_EVENTS" -eq 1 ] && printf " %-10s" "events"
 echo " │"
 echo "├──────────────────────────────────────────────────────────────────┤"
 
@@ -154,6 +171,12 @@ for member_path in "${MEMBERS[@]}"; do
     clippy_icon="✓"
     [[ "${CLIPPY_RESULT[$crate_name]:-}" == *fail* ]] && clippy_icon="✗"
     printf " %-10s" "$clippy_icon"
+  fi
+
+  if [ "$RUN_EVENTS" -eq 1 ]; then
+    events_icon="✓"
+    [[ "$EVENTS_RESULT" == *fail* ]] && events_icon="✗"
+    printf " %-10s" "$events_icon"
   fi
 
   echo " │"

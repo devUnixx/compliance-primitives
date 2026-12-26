@@ -26,6 +26,13 @@ memory = 1
 cpu = 97748
 memory = 37138
 
+# is_permitted_jurisdiction with the group filled to MAX_GROUP_CODES members
+# (worst-case linear scan over the group's jurisdiction codes). Measured by
+# `cargo test -p jurisdiction-flag bench_is_permitted_jurisdiction_large_group -- --nocapture`.
+[jurisdiction-flag.is_permitted_jurisdiction_large_group]
+cpu = 1
+memory = 1
+
 [policy-engine.evaluate]
 cpu = 1
 memory = 1
@@ -76,3 +83,11 @@ memory = 161406
 [circuit-breaker.is_frozen]
 cpu = 34785
 memory = 12808
+
+# batch_check at MAX_BATCH_SIZE: worst-case batch where every address is
+# checked against both denylist-gate and jurisdiction-flag. Measured by
+# `cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture`.
+# CI fails if either value regresses by more than 10%.
+[compliance-aggregator.batch_check_max_batch_size]
+cpu = 1
+memory = 1

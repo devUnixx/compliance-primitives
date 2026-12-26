@@ -1,0 +1,21 @@
+name: Events Documentation
+
+on:
+  push:
+    paths:
+      - 'EVENTS.md'
+      - 'contracts/**/src/lib.rs'
+      - 'scripts/check-events-docs.sh'
+  pull_request:
+    paths:
+      - 'EVENTS.md'
+      - 'contracts/**/src/lib.rs'
+      - 'scripts/check-events-docs.sh'
+
+jobs:
+  check-events-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check events documentation
+        run: ./scripts/check-events-docs.sh

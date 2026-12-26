@@ -12,6 +12,7 @@ members = [
     "contracts/pausable",
     "contracts/policy-engine",
     "crates/test-trace",
+    "crates/test-utils",
     "crates/ttl-policy",
     "examples/allowlist-token-usage",
     "examples/circuit-breaker-consumer",
@@ -43,6 +44,7 @@ soroban-sdk = "27.0.0"
 compliance-pausable = { path = "contracts/pausable" }
 compliance-check = { path = "contracts/compliance-check" }
 compliance-ttl = { path = "crates/ttl-policy" }
+compliance-test-utils = { path = "crates/test-utils" }
 
 [profile.release]
 opt-level = "z"

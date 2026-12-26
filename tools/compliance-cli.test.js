@@ -51,3 +51,37 @@ test('jurisdiction set rejects a missing code', () => {
 
   assert.notEqual(result.status, 0);
 });
+
+test('completion bash emits a bash completion script', () => {
+  const result = spawnSync(process.execPath, [
+    cli, 'completion', 'bash',
+  ], { encoding: 'utf8' });
+
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /complete -F/);
+  assert.match(result.stdout, /allowlist/);
+  assert.match(result.stdout, /denylist/);
+  assert.match(result.stdout, /jurisdiction/);
+  assert.match(result.stdout, /--dry-run/);
+});
+
+test('completion zsh emits a zsh completion script', () => {
+  const result = spawnSync(process.execPath, [
+    cli, 'completion', 'zsh',
+  ], { encoding: 'utf8' });
+
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /#compdef/);
+  assert.match(result.stdout, /allowlist/);
+  assert.match(result.stdout, /denylist/);
+  assert.match(result.stdout, /jurisdiction/);
+  assert.match(result.stdout, /--dry-run/);
+});
+
+test('completion rejects an unsupported shell', () => {
+  const result = spawnSync(process.execPath, [
+    cli, 'completion', 'fish',
+  ], { encoding: 'utf8' });
+
+  assert.notEqual(result.status, 0);
+});

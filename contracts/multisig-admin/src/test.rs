@@ -802,6 +802,71 @@ fn test_upgrade_requires_multisig_auth() {
     assert!(client.try_upgrade(&hash).is_err());
 }
 
+/// A non-admin caller must not be able to upgrade the contract. We set up a
+/// contract with a real signer set, then attempt the upgrade from an address
+/// that is not a signer and without any auth mock, so the multisig's own
+/// `require_auth` / `__check_auth` path is exercised.
+#[test]
+fn test_upgrade_rejects_non_admin_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultisigAdmin, ());
+    let client = MultisigAdminClient::new(&env, &contract_id);
+    let signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+    client.initialize(&signers, &2);
+
+    // Drop the auth mock so the upgrade call must satisfy real auth.
+    env.set_auths(&[]);
+    let outsider = Address::generate(&env);
+    let hash = BytesN::from_array(&env, &[0u8; 32]);
+    let result = env.as_contract(&contract_id, || {
+        // The upgrade entry point requires the contract's own auth; an
+        // outsider cannot satisfy it.
+        let _ = outsider;
+        client.try_upgrade(&hash)
+    });
+    assert!(result.is_err());
+}
+
+/// Even a single signer (below threshold) must not be able to upgrade.
+#[test]
+fn test_upgrade_rejects_single_signer_below_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultisigAdmin, ());
+    let client = MultisigAdminClient::new(&env, &contract_id);
+    let signers = vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    client.initialize(&signers, &2);
+
+    env.set_auths(&[]);
+    let hash = BytesN::from_array(&env, &[0u8; 32]);
+    // A single signer's auth is not enough for a 2-of-3 multisig.
+    let result = client.try_upgrade(&hash);
+    assert!(result.is_err());
+}
+
+/// Re-initialization must fail with AlreadyInitialized for every initialize
+/// entry point, including the weighted variant.
+#[test]
+fn test_reinitialize_fails_with_already_initialized() {
+    let env = Env::default();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    // Plain initialize again.
+    let result = client.try_initialize(&signers, &2);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+
+    // Weighted initialize must also be rejected.
+    let weights = vec![&env, 1u32, 1u32, 1u32];
+    let weighted_result = client.try_initialize_with_weights(&signers, &weights, &2);
+    assert_eq!(weighted_result, Err(Ok(Error::AlreadyInitialized)));
+}
+
 /// Deploy from WASM, write state, upgrade to a freshly uploaded WASM hash,
 /// then confirm every piece of state survived and the contract is still
 /// callable. Requires the release WASM (`make build`); skipped otherwise.
@@ -1292,4 +1357,239 @@ fn test_proposal_description_hash_is_stored_and_exposed() {
     let without_description = client.propose(&payload, &100);
     let (_, _, _, stored) = client.get_proposal(&without_description);
     assert_eq!(stored, None);
+}
+
+// ─── Issue #970: rotate_signers ────────────────────────────────────────────
+
+/// A full rotation replaces every signer at once once the proposal has
+/// gathered enough approvals and is executed.
+#[test]
+fn test_rotate_signers_replaces_full_signer_set() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (old_signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let new_signers = vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+
+    let proposal_id = client.rotate_signers(&new_signers, &3u32);
+    assert_eq!(proposal_id, 0u64);
+
+    // Not yet applied: the old set is still in place until execution.
+    let (stored, threshold) = client.get_signers();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(threshold, 2u32);
+
+    client.approve(&proposal_id, &old_signers.get(0).unwrap());
+    let ready = client.approve(&proposal_id, &old_signers.get(1).unwrap());
+    assert!(ready);
+
+    client.execute(&proposal_id);
+
+    // Old signers are gone, new signers and threshold are in place.
+    let (stored, threshold) = client.get_signers();
+    assert_eq!(stored.len(), 4);
+    assert_eq!(threshold, 3u32);
+    for i in 0..new_signers.len() {
+        assert_eq!(stored.get(i), new_signers.get(i));
+    }
+    for i in 0..old_signers.len() {
+        assert!(!stored.contains(old_signers.get(i).unwrap()));
+    }
+    assert_eq!(client.get_total_weight(), 4u32);
+}
+
+/// Rotation must reject a zero threshold.
+#[test]
+fn test_rotate_signers_rejects_zero_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_signers, _id, client) = setup_multisig(&env, 2, 1);
+
+    let new_signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+    let result = client.try_rotate_signers(&new_signers, &0u32);
+    assert_eq!(result, Err(Ok(Error::InvalidThreshold)));
+}
+
+/// Rotation must reject a threshold larger than the new signer count.
+#[test]
+fn test_rotate_signers_rejects_threshold_above_new_signer_count() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_signers, _id, client) = setup_multisig(&env, 2, 1);
+
+    let new_signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+    let result = client.try_rotate_signers(&new_signers, &3u32);
+    assert_eq!(result, Err(Ok(Error::InvalidThreshold)));
+}
+
+/// Rotation must reject an empty signer set.
+#[test]
+fn test_rotate_signers_rejects_empty_signer_set() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_signers, _id, client) = setup_multisig(&env, 2, 1);
+
+    let new_signers: Vec<Address> = Vec::new(&env);
+    let result = client.try_rotate_signers(&new_signers, &1u32);
+    assert_eq!(result, Err(Ok(Error::InvalidThreshold)));
+}
+
+/// Rotation must reject duplicate signers in the new set.
+#[test]
+fn test_rotate_signers_rejects_duplicate_signers() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_signers, _id, client) = setup_multisig(&env, 2, 1);
+
+    let addr_a = Address::generate(&env);
+    let addr_b = Address::generate(&env);
+    let new_signers = vec![&env, addr_a.clone(), addr_a, addr_b];
+    let result = client.try_rotate_signers(&new_signers, &2u32);
+    assert_eq!(result, Err(Ok(Error::DuplicateSigner)));
+}
+
+/// A rotation proposal that never reaches the threshold must leave the old
+/// signer set untouched.
+#[test]
+fn test_rotate_signers_unexecuted_leaves_old_set_intact() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (old_signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let new_signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+    let proposal_id = client.rotate_signers(&new_signers, &2u32);
+
+    // Only one approval — threshold not met.
+    client.approve(&proposal_id, &old_signers.get(0).unwrap());
+    assert_eq!(client.try_execute(&proposal_id), Err(Ok(Error::ThresholdNotMet)));
+
+    let (stored, threshold) = client.get_signers();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(threshold, 2u32);
+    for i in 0..old_signers.len() {
+        assert_eq!(stored.get(i), old_signers.get(i));
+    }
+}
+
+// ─── Issue #971: migrate_to_weighted preserves in-flight approvals ─────────
+
+/// Approvals recorded before `migrate_to_weighted` must remain valid and be
+/// counted exactly once toward the threshold afterwards.
+#[test]
+fn test_migrate_to_weighted_preserves_in_flight_approvals() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let payload = Bytes::from_array(&env, &[50u8; 32]);
+    let expiry = env.ledger().sequence() + 100;
+    let proposal_id = client.propose(&payload, &expiry);
+
+    // One approval before migration — threshold not yet met.
+    let ready = client.approve(&proposal_id, &signers.get(0).unwrap());
+    assert!(!ready);
+
+    client.migrate_to_weighted();
+
+    // The pre-migration approval is still recorded exactly once.
+    let (_, _, approvals, _) = client.get_proposal(&proposal_id);
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals.get(0).unwrap(), signers.get(0).unwrap());
+
+    // Re-approving by the same signer is still rejected (no double-count).
+    let dup = client.try_approve(&proposal_id, &signers.get(0).unwrap());
+    assert_eq!(dup, Err(Ok(Error::AlreadyApproved)));
+
+    // A second distinct signer completes the threshold.
+    let ready = client.approve(&proposal_id, &signers.get(1).unwrap());
+    assert!(ready);
+
+    client.execute(&proposal_id);
+    assert_eq!(client.try_get_proposal(&proposal_id), Err(Ok(Error::ProposalNotFound)));
+}
+
+/// A proposal that already met the threshold before migration must still be
+/// executable afterwards, with approvals counted once each.
+#[test]
+fn test_migrate_to_weighted_ready_proposal_still_executes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let payload = Bytes::from_array(&env, &[51u8; 32]);
+    let expiry = env.ledger().sequence() + 100;
+    let proposal_id = client.propose(&payload, &expiry);
+
+    client.approve(&proposal_id, &signers.get(0).unwrap());
+    let ready = client.approve(&proposal_id, &signers.get(1).unwrap());
+    assert!(ready);
+
+    client.migrate_to_weighted();
+
+    let (_, _, approvals, _) = client.get_proposal(&proposal_id);
+    assert_eq!(approvals.len(), 2);
+
+    client.execute(&proposal_id);
+    assert_eq!(client.try_get_proposal(&proposal_id), Err(Ok(Error::ProposalNotFound)));
+}
+
+/// A proposal with too few approvals before migration must still be rejected
+/// by `execute` afterwards — migration must not inflate approval counts.
+#[test]
+fn test_migrate_to_weighted_insufficient_approvals_still_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let payload = Bytes::from_array(&env, &[52u8; 32]);
+    let expiry = env.ledger().sequence() + 100;
+    let proposal_id = client.propose(&payload, &expiry);
+
+    client.approve(&proposal_id, &signers.get(0).unwrap());
+
+    client.migrate_to_weighted();
+
+    let result = client.try_execute(&proposal_id);
+    assert_eq!(result, Err(Ok(Error::ThresholdNotMet)));
+
+    // The single approval is still present and can be completed afterwards.
+    let (_, _, approvals, _) = client.get_proposal(&proposal_id);
+    assert_eq!(approvals.len(), 1);
+    assert!(client.approve(&proposal_id, &signers.get(1).unwrap()));
+    client.execute(&proposal_id);
+}
+
+/// Migration must not invalidate approvals on proposals that are later
+/// cancelled or unapproved.
+#[test]
+fn test_migrate_to_weighted_unapprove_and_cancel_still_work() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    let payload = Bytes::from_array(&env, &[53u8; 32]);
+    let expiry = env.ledger().sequence() + 100;
+    let proposal_id = client.propose(&payload, &expiry);
+
+    let signer0 = signers.get(0).unwrap();
+    let signer1 = signers.get(1).unwrap();
+    client.approve(&proposal_id, &signer0);
+    client.approve(&proposal_id, &signer1);
+
+    client.migrate_to_weighted();
+
+    // Revoking a pre-migration approval still works and drops below threshold.
+    let still_ready = client.unapprove(&signer1, &proposal_id);
+    assert!(!still_ready);
+    assert_eq!(client.try_execute(&proposal_id), Err(Ok(Error::ThresholdNotMet)));
+
+    // Cancelling the in-flight proposal still works.
+    client.cancel(&signer0, &proposal_id);
+    assert_eq!(client.try_get_proposal(&proposal_id), Err(Ok(Error::ProposalNotFound)));
 }

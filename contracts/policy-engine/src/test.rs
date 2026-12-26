@@ -847,6 +847,64 @@ fn test_upgrade_requires_admin() {
     );
 }
 
+/// Every upgrade entry point must reject a non-admin caller with
+/// `Error::NotAuthorized`, even when a pending proposal exists.
+#[test]
+fn test_all_upgrade_entry_points_reject_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    // propose_upgrade
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &10),
+        Err(Ok(Error::NotAuthorized)),
+    );
+
+    // Create a pending proposal as the real admin so commit/cancel have
+    // something to act on.
+    client.propose_upgrade(&admin, &wasm_hash, &10);
+
+    // commit_upgrade
+    assert_eq!(
+        client.try_commit_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized)),
+    );
+
+    // cancel_upgrade
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized)),
+    );
+
+    // The pending proposal must still be intact after the rejected calls.
+    assert_eq!(client.try_commit_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+}
+
+/// Re-calling `initialize` must fail with `Error::AlreadyInitialized`.
+#[test]
+fn test_initialize_rejects_reinitialization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+    let other_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_initialize(&other_admin, &CombineOp::Any, &None),
+        Err(Ok(Error::AlreadyInitialized)),
+    );
+    assert_eq!(
+        client.try_initialize(&admin, &CombineOp::All, &None),
+        Err(Ok(Error::AlreadyInitialized)),
+    );
+
+    // The original admin and operator must be unchanged.
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_op(), CombineOp::All);
+}
+
 #[test]
 fn test_upgrade_cannot_commit_before_delay() {
     let env = Env::default();

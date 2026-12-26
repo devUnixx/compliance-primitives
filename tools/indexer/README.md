@@ -11,17 +11,91 @@ of it — this is the foundation, not the full product.
 |-----------|--------|-----|
 | Runtime | Node.js 20+ | Ships everywhere, native `fetch`, zero install friction |
 | Language | TypeScript | Type safety without a heavy compile step (`tsx` for dev) |
-| Database | SQLite ([sql.js](https://sql.js.org)) | Pure WebAssembly — no native build step, no compiler toolchain required |
+| Database | SQLite ([sql.js](https://sql.js.org)) or Postgres (`pg`) | Pluggable storage backend: SQLite is pure WebAssembly with no native build step; Postgres supports multi-instance deployments |
 | RPC | Raw JSON-RPC (`getEvents`) | Minimal deps; only one RPC method is needed |
 
-`sql.js` runs SQLite entirely in WebAssembly and holds the database
-in-memory. The indexer exports the in-memory state to disk after every
-write batch, so restarts resume from the last checkpoint. The database
-file (default: `compliance.db`) is a standard SQLite file — you can open
-it with any SQLite tool (`sqlite3`, DB Browser for SQLite, etc.).
+### Storage backends
 
-To use Postgres instead of SQLite, swap `sql.js` for `pg` and translate
-the SQL in `src/db.ts` — the schema is plain ANSI SQL.
+All database access goes through a small storage abstraction (`src/storage.ts`)
+that exposes the same interface regardless of backend. Two implementations
+ship with the indexer:
+
+| Backend | `STORAGE_BACKEND` value | Driver | When to use |
+|---------|-------------------------|--------|-------------|
+| SQLite | `sqlite` (default) | `sql.js` (WebAssembly) | Single-instance deployments, local development, embedded use |
+| Postgres | `postgres` | `pg` (connection pool) | Multi-instance deployments, shared storage, managed databases |
+
+**SQLite** runs entirely in WebAssembly and holds the database in-memory.
+The indexer exports the in-memory state to disk after every write batch, so
+restarts resume from the last checkpoint. The database file (default:
+`compliance.db`) is a standard SQLite file — you can open it with any SQLite
+tool (`sqlite3`, DB Browser for SQLite, etc.).
+
+**Postgres** connects to an external server over TCP using a pooled `pg`
+client. Select it with:
+
+```sh
+STORAGE_BACKEND=postgres
+DATABASE_URL=postgres://indexer:indexer@localhost:5432/compliance_indexer
+```
+
+`DATABASE_URL` is required when `STORAGE_BACKEND=postgres` and ignored for
+SQLite. `DB_PATH` is only used by the SQLite backend.
+
+#### Migrations
+
+Both backends share the same versioned migration list. On startup the indexer
+reads `schema_migrations`, applies any migrations newer than the highest
+recorded version, and records each one with an ISO-8601 `applied_at`
+timestamp. Migrations are additive and idempotent, so upgrading the indexer
+binary preserves existing events and materialised state.
+
+On Postgres, migrations run inside a transaction guarded by an advisory lock,
+so starting several indexer instances at once will not race on schema
+creation — one instance applies the migrations and the others wait and then
+observe the updated `schema_migrations` table.
+
+#### Connection pooling
+
+The Postgres backend uses a `pg` connection pool. Pool size and timeouts are
+configurable:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DATABASE_URL` | _(required for Postgres)_ | Postgres connection string |
+| `PG_POOL_MAX` | `10` | Maximum number of pooled connections |
+| `PG_IDLE_TIMEOUT_MS` | `30000` | How long an idle connection is kept before being closed |
+| `PG_CONNECTION_TIMEOUT_MS` | `5000` | How long to wait for a connection before failing |
+
+Each poll cycle's writes are applied inside a single transaction acquired
+from the pool, so a poll either commits all of its events and materialised
+state updates or none of them.
+
+#### Multi-instance deployment
+
+Postgres makes it possible to run more than one indexer process against the
+same database, but the indexer does not coordinate writers for you:
+
+- **Concurrent writers**: two instances polling the same contract set will
+  both try to insert the same events. The `events` table has a uniqueness
+  constraint on `(contract_id, ledger_sequence, source_tx_hash, event_type)`
+  and materialised-state writes are upserts/deletes, so duplicate writes are
+  harmless — but you will waste RPC calls and database work. Prefer running a
+  single writer per contract set, and scale readers (API services, dashboards)
+  horizontally instead.
+- **Checkpoint handling**: `indexer_state.last_ledger` is a single shared
+  row. Instances advance it independently; the effective checkpoint is
+  whichever instance wrote last. If you need strict partitioning, give each
+  instance its own database or schema and a disjoint set of contract IDs.
+- **Health checks**: `/health` and `/status` reflect the state of the local
+  process only. Point your load balancer or orchestrator probe at the writer
+  instance, or check `indexer_state.last_ledger` directly in Postgres to
+  verify overall progress.
+- **Failover**: because the checkpoint lives in Postgres, a replacement
+  instance resumes from the last committed ledger without any local state.
+  Make sure the RPC retention window covers the time it takes to notice a
+  failed instance and start a new one.
+=======
 
 ---
 
@@ -111,8 +185,8 @@ that starts the indexer together with a Postgres service.
 
 | Service | Purpose |
 |---------|---------|
-| `indexer` | Builds `tools/indexer/Dockerfile`, runs the compliance indexer, and persists its SQLite database in the `indexer_data` volume. |
-| `postgres` | Provides a Postgres 16 instance for local development and future Postgres-backed indexer work. The current indexer implementation uses SQLite; the Postgres service is provisioned so database infrastructure is available without manual setup. |
+| `indexer` | Builds `tools/indexer/Dockerfile` and runs the compliance indexer. By default it persists its SQLite database in the `indexer_data` volume; set `STORAGE_BACKEND=postgres` and `DATABASE_URL=postgres://indexer:indexer@postgres:5432/compliance_indexer` to use the bundled Postgres service instead. |
+| `postgres` | Provides a Postgres 16 instance for local development and Postgres-backed indexer deployments. |
 
 ### Run
 
@@ -143,7 +217,9 @@ defaults:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DB_PATH` | `/data/compliance.db` | SQLite path inside the indexer container |
+| `STORAGE_BACKEND` | `sqlite` | Storage backend (`sqlite` or `postgres`) |
+| `DB_PATH` | `/data/compliance.db` | SQLite path inside the indexer container (SQLite backend only) |
+| `DATABASE_URL` | `postgres://indexer:indexer@postgres:5432/compliance_indexer` | Postgres connection string (used when `STORAGE_BACKEND=postgres`) |
 | `HEALTH_PORT` | `8080` | Port for `/health` and `/status` |
 | `POSTGRES_DB` | `compliance_indexer` | Postgres database name |
 | `POSTGRES_USER` | `indexer` | Postgres user |
@@ -198,11 +274,51 @@ The repository’s `prepublishOnly` hook runs typechecking, lint, build, and tes
 | `POLICY_ENGINE_CONTRACT_ID` | _(empty)_ | Contract ID of your `policy-engine` deployment |
 | `CIRCUIT_BREAKER_CONTRACT_ID` | _(empty)_ | Contract ID of your `circuit-breaker` deployment |
 | `AUDIT_LOG_CONTRACT_ID` | _(empty)_ | Contract ID of your `audit-log` deployment |
-| `DB_PATH` | _(required)_ | SQLite file path |
+| `STORAGE_BACKEND` | `sqlite` | Storage backend: `sqlite` or `postgres` |
+| `DB_PATH` | _(required for SQLite)_ | SQLite file path |
+| `DATABASE_URL` | _(required for Postgres)_ | Postgres connection string, e.g. `postgres://indexer:indexer@localhost:5432/compliance_indexer` |
+| `PG_POOL_MAX` | `10` | Maximum Postgres pool connections |
+| `PG_IDLE_TIMEOUT_MS` | `30000` | Postgres idle connection timeout in milliseconds |
+| `PG_CONNECTION_TIMEOUT_MS` | `5000` | Postgres connection timeout in milliseconds |
 | `POLL_INTERVAL_MS` | `5000` | How often to poll the RPC node; transient failures use exponential backoff |
 | `START_LEDGER` | `0` | Ledger to start from (0 = auto ~24h ago) |
 | `END_LEDGER` | `0` | Inclusive ledger limit for a bounded backfill; exits after indexing it (0 = poll indefinitely) |
 | `HEALTH_PORT` | _(unset)_ | TCP port for the health/metrics HTTP server (see [Health endpoint](#health-endpoint)); omit to disable |
+| `LOG_FORMAT` | `text` | Log output format: `text` (human-readable, default) or `json` (one JSON object per line; see [Logging](#logging)) |
+
+---
+
+## Logging
+
+By default the indexer writes human-readable plain-text lines to stdout/stderr.
+Set `LOG_FORMAT=json` to emit one structured JSON object per line instead —
+this is intended for shipping logs to aggregators (Loki, Elasticsearch,
+Datadog, CloudWatch, etc.) where plain text is hard to parse.
+
+```sh
+LOG_FORMAT=json npm start
+# or in Docker:
+docker run --rm -e LOG_FORMAT=json … compliance-indexer:latest
+```
+
+### JSON record schema
+
+Every JSON log line is a single object with these fields:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `timestamp` | `string` | ISO-8601 timestamp when the record was emitted |
+| `level` | `string` | Severity: `debug`, `info`, `warn`, or `error` |
+| `message` | `string` | Human-readable log message |
+| _context fields_ | _any_ | Additional structured fields attached to the log call (e.g. `ledger`, `contractId`, `eventType`, `error`), merged at the top level |
+
+Example line:
+
+```json
+{"timestamp":"2026-09-27T06:00:00.000Z","level":"info","message":"poll complete","lastLedger":1234567,"eventsIndexed":12}
+```
+
+Any unrecognised `LOG_FORMAT` value falls back to `text`.
 
 ---
 
@@ -252,8 +368,11 @@ The server is not started if `HEALTH_PORT` is unset — the process behaves iden
 
 ## Database schema
 
-The indexer writes to a set of SQLite tables. The schema is defined in
-`src/db.ts` and is applied (and migrated) automatically on startup.
+The indexer writes to a set of tables that are identical across the SQLite
+and Postgres backends. The schema is defined in `src/db.ts` and is applied
+(and migrated) automatically on startup. Column types below are shown in
+their SQLite form; on Postgres, `INTEGER` primary keys become `BIGSERIAL`
+and `TEXT` columns become `TEXT`.
 
 ### `events` — raw event log
 
@@ -476,6 +595,102 @@ WHERE e.event_type = 'AllowAdd'
 
 ---
 
+## Cross-contract compliance history (#999)
+
+`ComplianceDb.addressHistory()` returns a single, ledger-ordered timeline for
+one address across **every** indexed contract. It joins the raw `events` log
+with the materialised `denylist`, `allowlist`, and `jurisdictions` tables so
+one call answers "what has ever happened to this address, and what is its
+current state?" without the caller writing the join by hand.
+
+```ts
+import { ComplianceDb } from "compliance-indexer";
+
+const db = await ComplianceDb.open("compliance.db");
+const history = db.addressHistory("G...", {
+  contractId: "C...",   // optional: restrict to one contract
+  eventType: "Blocked", // optional: restrict to one event type
+  limit: 100,           // optional: page size (default 100)
+  offset: 0,            // optional: page offset (default 0)
+});
+```
+
+Each entry carries the event's ledger, timestamp, contract, event type and
+address, plus the current membership/jurisdiction snapshot for that address
+(`on_denylist`, `on_allowlist`, `jurisdiction`) so a single row shows both the
+historical event and the present-day state.
+
+### CLI
+
+The same query is exposed as a subcommand. `query` and `history` are aliases:
+
+```sh
+# Full cross-contract history for one address
+npm start -- query --address G...
+
+# Same thing via the `history` alias
+npm start -- history --address G...
+
+# Restrict to one contract and event type, paged
+npm start -- query --address G... --contract C... --type Blocked --limit 50 --offset 50
+
+# Machine-readable output for scripting
+npm start -- query --address G... --json
+```
+
+| Flag | Description |
+|------|-------------|
+| `--address <addr>` | _(required)_ Address whose history to return |
+| `--contract <id>` | Only include events emitted by this contract |
+| `--type <event_type>` | Only include events of this type (e.g. `DenyAdd`, `Blocked`) |
+| `--limit <n>` | Maximum rows to return (default `100`) |
+| `--offset <n>` | Rows to skip, for paging (default `0`) |
+| `--json` | Emit a JSON array instead of a human-readable table |
+
+---
+
+## CSV export (#1000)
+
+`export --format csv` writes the indexed events to a spreadsheet-friendly CSV
+file for compliance teams. It accepts the same filters as the history query
+plus a ledger range, and writes to stdout when `--out` is omitted.
+
+```sh
+# Export everything to a file
+npm start -- export --format csv --out events.csv
+
+# Export one address's history
+npm start -- export --format csv --address G... --out address.csv
+
+# Export a ledger range for one contract, straight to stdout
+npm start -- export --format csv --contract C... --from-ledger 1000 --to-ledger 2000 > slice.csv
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format <fmt>` | _(required)_ Output format; currently `csv` |
+| `--out <file>` | Destination file (default: stdout) |
+| `--address <addr>` | Only export events involving this address |
+| `--contract <id>` | Only export events emitted by this contract |
+| `--type <event_type>` | Only export events of this type |
+| `--from-ledger <n>` | Inclusive lower bound on `ledger_sequence` |
+| `--to-ledger <n>` | Inclusive upper bound on `ledger_sequence` |
+
+### CSV columns
+
+Columns are emitted in this fixed order, with a header row:
+
+`ledger_sequence`, `timestamp`, `contract_id`, `event_type`, `address`,
+`address_to`, `amount`, `jurisdiction`, `signer_address`, `new_threshold`,
+`valid_count`, `policy_from`, `policy_to`, `policy_passed`, `kind`, `source`,
+`detail`, `source_tx_hash`
+
+Fields are RFC 4180 quoted when they contain a comma, quote, or newline; `NULL`
+values are written as empty cells.
+
+---
+=======
+
 ## How it works
 
 1. On startup, reads `last_ledger` from `indexer_state`.
@@ -483,8 +698,9 @@ WHERE e.event_type = 'AllowAdd'
    contract IDs, from `last_ledger + 1` to `latestLedger`.
 3. Decodes each event's XDR topics/data into typed structs.
 4. Applies events to both the raw `events` log and the materialised state
-   tables (`allowlist`, `denylist`, `jurisdictions`) inside a single SQLite
-   transaction per poll cycle.
+   tables (`allowlist`, `denylist`, `jurisdictions`) inside a single
+   database transaction per poll cycle (SQLite or Postgres, depending on
+   `STORAGE_BACKEND`).
 5. Persists the new `last_ledger` and sleeps until the next poll.
 
 ### Retry and backoff behaviour
@@ -531,7 +747,7 @@ These two approaches solve overlapping but different problems:
 
 | | This indexer | On-chain audit-log (#108) |
 |---|---|---|
-| **Where data lives** | Off-chain SQLite/Postgres | On-chain Soroban storage |
+| **Where data lives** | Off-chain SQLite or Postgres | On-chain Soroban storage |
 | **Query flexibility** | Arbitrary SQL | Limited to contract views |
 | **Cost** | Free (no ledger fees) | Every write costs XLM |
 | **Trust model** | Operator must not tamper | Immutable, verifiable by anyone |
@@ -568,6 +784,11 @@ verifiability, and this indexer for cheap, flexible off-chain reporting.
 
 - **Single-node RPC**: there is no failover between multiple RPC endpoints.
   If the configured node is down, polls will error and retry next tick.
+
+- **Single writer per contract set**: the Postgres backend allows multiple
+  indexer instances to share a database, but there is no leader election or
+  write coordination. Run one writer per contract set and scale readers
+  horizontally; see [Multi-instance deployment](#multi-instance-deployment).
 
 - **No XDR SDK dependency**: topics/data are decoded with a hand-rolled XDR
   reader. This covers the five event types in this repo exactly. If contract

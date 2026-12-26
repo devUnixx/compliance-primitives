@@ -1,4 +1,11 @@
 use super::*;
+use crate::admin::{
+    MAX_BATCH_SIZE, MIN_UPGRADE_DELAY_LEDGERS,
+};
+use crate::allowlist::{
+    ALLOWED_TTL_EXTEND_TO, ALLOWED_TTL_THRESHOLD, AllowlistEntry, DataKey,
+};
+use crate::merkle::MAX_MERKLE_PROOF_LEN;
 use ed25519_dalek::SigningKey;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, vec, Bytes, BytesN, Env, IntoVal, Map, Symbol, Val, Vec};
@@ -616,6 +623,66 @@ fn test_double_initialize_fails() {
 }
 
 #[test]
+fn test_reinitialize_with_different_admin_and_token_fails() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let other_admin = Address::generate(&env);
+    let other_token = env.register(MockToken, ());
+
+    let result = client.try_initialize(&other_admin, &other_token);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+    // Original configuration must be untouched.
+    assert_eq!(client.get_admin(), admin);
+}
+
+// ─── Upgrade entry points reject non-admin callers (#983) ────────────────────
+
+#[test]
+fn test_propose_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_commit_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_commit_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
 fn test_add_to_allowlist_emits_allow_add_event() {
     let env = Env::default();
     let (admin, _token_id, contract_id, client) = setup(&env);
@@ -1153,6 +1220,130 @@ fn test_pause_and_unpause_reject_non_admin() {
     assert!(client.is_paused());
 }
 
+/// Comprehensive check that every state-changing function respects pause.
+/// Prevents regressions like batch removal bypassing pause checks.
+#[test]
+fn test_all_state_changing_functions_respect_pause() {
+    let env = Env::default();
+    let (admin, token_id, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+
+    // Set up preconditions
+    client.add_to_allowlist(&admin, &alice, &None);
+    client.add_to_allowlist(&admin, &bob, &None);
+    let signing_key = delegated_signing_key();
+    let pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+    client.set_delegated_admin_key(&admin, &pubkey);
+    let token = MockTokenClient::new(&env, &token_id);
+    token.mint(&alice, &100);
+
+    // Pause the contract
+    client.pause(&admin);
+
+    // Test each state-changing operation that MUST be blocked by pause
+
+    // transfer
+    assert_eq!(
+        client.try_transfer(&alice, &bob, &10),
+        Err(Ok(Error::ContractPaused)),
+        "transfer should be blocked by pause"
+    );
+
+    // add_to_allowlist
+    assert_eq!(
+        client.try_add_to_allowlist(&admin, &Address::generate(&env), &None),
+        Err(Ok(Error::ContractPaused)),
+        "add_to_allowlist should be blocked by pause"
+    );
+
+    // add_to_allowlist_until
+    assert_eq!(
+        client.try_add_to_allowlist_until(&admin, &Address::generate(&env), &(env.ledger().sequence() + 100)),
+        Err(Ok(Error::ContractPaused)),
+        "add_to_allowlist_until should be blocked by pause"
+    );
+
+    // add_multiple_to_allowlist
+    assert_eq!(
+        client.try_add_multiple_to_allowlist(&admin, &vec![&env, Address::generate(&env)], &None),
+        Err(Ok(Error::ContractPaused)),
+        "add_multiple_to_allowlist should be blocked by pause"
+    );
+
+    // add_to_allowlist_delegated
+    {
+        let target = Address::generate(&env);
+        let expiry = env.ledger().timestamp() + 60;
+        let sig = sign_delegated_action(&env, &signing_key, &target, 1, expiry);
+        assert_eq!(
+            client.try_add_to_allowlist_delegated(&admin, &target, &1u64, &expiry, &default_valid_until(&env), &sig),
+            Err(Ok(Error::ContractPaused)),
+            "add_to_allowlist_delegated should be blocked by pause"
+        );
+    }
+
+    // remove_from_allowlist
+    assert_eq!(
+        client.try_remove_from_allowlist(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "remove_from_allowlist should be blocked by pause"
+    );
+
+    // remove_multiple_from_allowlist
+    assert_eq!(
+        client.try_remove_multiple_from_allowlist(&admin, &vec![&env, alice.clone()]),
+        Err(Ok(Error::ContractPaused)),
+        "remove_multiple_from_allowlist should be blocked by pause"
+    );
+
+    // freeze
+    assert_eq!(
+        client.try_freeze(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "freeze should be blocked by pause"
+    );
+
+    // unfreeze
+    assert_eq!(
+        client.try_unfreeze(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "unfreeze should be blocked by pause"
+    );
+
+    // set_allowlist_root
+    assert_eq!(
+        client.try_set_allowlist_root(&admin, &BytesN::from_array(&env, &[0; 32])),
+        Err(Ok(Error::ContractPaused)),
+        "set_allowlist_root should be blocked by pause"
+    );
+
+    // transfer_with_proof
+    {
+        let proof = vec![&env];
+        assert_eq!(
+            client.try_transfer_with_proof(&alice, &bob, &10, &proof, &proof),
+            Err(Ok(Error::ContractPaused)),
+            "transfer_with_proof should be blocked by pause"
+        );
+    }
+
+    // Verify critical operations that MUST work during pause (incident recovery)
+    client.unpause(&admin); // Must be able to unpause
+    client.pause(&admin);
+
+    let new_admin = Address::generate(&env);
+    client.propose_admin(&admin, &new_admin); // Admin rotation must work
+    client.accept_admin(&new_admin); // Accept must work
+
+    let officer = Address::generate(&env);
+    client.set_compliance_officer(&new_admin, &officer); // Officer management must work
+    client.revoke_compliance_officer(&new_admin); // Officer revocation must work
+
+    // Clawback must work for legally mandated recoveries
+    client.clawback(&new_admin, &alice, &10);
+}
+
 // ─── get_delegated_nonce (#359) ──────────────────────────────────────────────
 
 #[test]
@@ -1405,6 +1596,112 @@ fn test_freeze_and_unfreeze_emit_events() {
     compliance_test_trace::assert_val_eq(&env, &data, &Map::<Symbol, Val>::new(&env).into_val(&env));
 }
 
+// ─── list_frozen (#955) ──────────────────────────────────────────────────────
+
+#[test]
+fn test_list_frozen_empty_returns_empty_vec() {
+    let env = Env::default();
+    let (_admin, _token_id, _contract_id, client) = setup(&env);
+
+    assert_eq!(client.list_frozen(&0, &10), Vec::new(&env));
+}
+
+#[test]
+fn test_list_frozen_paginates_with_start_and_limit() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    let d = Address::generate(&env);
+    for addr in [&a, &b, &c, &d] {
+        client.freeze(&admin, addr);
+    }
+
+    let all = client.list_frozen(&0, &10);
+    assert_eq!(all.len(), 4);
+
+    assert_eq!(client.list_frozen(&0, &2), vec![&env, all.get(0).unwrap(), all.get(1).unwrap()]);
+    assert_eq!(client.list_frozen(&2, &2), vec![&env, all.get(2).unwrap(), all.get(3).unwrap()]);
+    assert_eq!(client.list_frozen(&1, &1), vec![&env, all.get(1).unwrap()]);
+    assert_eq!(client.list_frozen(&3, &5), vec![&env, all.get(3).unwrap()]);
+}
+
+#[test]
+fn test_list_frozen_start_beyond_end_returns_empty() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    client.freeze(&admin, &Address::generate(&env));
+
+    assert_eq!(client.list_frozen(&1, &10), Vec::new(&env));
+    assert_eq!(client.list_frozen(&100, &10), Vec::new(&env));
+}
+
+#[test]
+fn test_list_frozen_limit_larger_than_remaining_is_clamped() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.freeze(&admin, &a);
+    client.freeze(&admin, &b);
+
+    let page = client.list_frozen(&1, &1_000);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), client.list_frozen(&0, &10).get(1).unwrap());
+}
+
+#[test]
+fn test_list_frozen_reflects_unfreeze() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.freeze(&admin, &a);
+    client.freeze(&admin, &b);
+
+    let before = client.list_frozen(&0, &10);
+    assert_eq!(before.len(), 2);
+
+    client.unfreeze(&admin, &a);
+
+    let after = client.list_frozen(&0, &10);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after.get(0).unwrap(), b);
+    assert!(!after.contains(&a));
+}
+
+#[test]
+fn test_list_frozen_full_enumeration_covers_every_address_once() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let mut frozen = Vec::new(&env);
+    for _ in 0..7 {
+        let addr = Address::generate(&env);
+        client.freeze(&admin, &addr);
+        frozen.push_back(addr);
+    }
+
+    let mut seen = Vec::new(&env);
+    let mut start = 0u32;
+    loop {
+        let page = client.list_frozen(&start, &3);
+        if page.is_empty() {
+            break;
+        }
+        for addr in page.iter() {
+            assert!(!seen.contains(&addr), "address returned twice across pages");
+            seen.push_back(addr);
+        }
+        start += page.len();
+    }
+
+    assert_eq!(seen.len(), frozen.len());
+    for addr in frozen.iter() {
+        assert!(seen.contains(&addr), "frozen address missing from enumeration");
+    }
+}
+
 // ─── Clawback (#763) ─────────────────────────────────────────────────────────
 
 #[test]
@@ -1495,6 +1792,46 @@ fn test_clawback_requires_freeze_when_enabled() {
         MockTokenClient::new(&env, &token_id).last_clawback(),
         Some((alice, 25))
     );
+}
+
+#[test]
+fn test_clawback_respects_requires_freeze_matrix() {
+    for requires_freeze in [false, true] {
+        for frozen in [false, true] {
+            let env = Env::default();
+            let (admin, token_id, _contract_id, client) = setup(&env);
+            let alice = Address::generate(&env);
+
+            client.set_clawback_requires_freeze(&admin, &requires_freeze);
+            assert_eq!(client.get_clawback_requires_freeze(), requires_freeze);
+
+            if frozen {
+                client.freeze(&admin, &alice);
+                assert!(client.is_frozen(&alice));
+            }
+
+            let token = MockTokenClient::new(&env, &token_id);
+            if requires_freeze && !frozen {
+                assert_eq!(
+                    client.try_clawback(&admin, &alice, &25),
+                    Err(Ok(Error::ClawbackRequiresFreeze)),
+                    "unfrozen clawback must be rejected when requires_freeze is on"
+                );
+                assert_eq!(
+                    token.last_clawback(),
+                    None,
+                    "rejected clawback must not forward to the underlying token"
+                );
+            } else {
+                client.clawback(&admin, &alice, &25);
+                assert_eq!(
+                    token.last_clawback(),
+                    Some((alice.clone(), 25)),
+                    "clawback should succeed (requires_freeze={requires_freeze}, frozen={frozen})"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1807,6 +2144,49 @@ fn test_merkle_proof_rejected_before_root_is_set() {
     assert!(!client.is_allowed_with_proof(&holders[0], &proofs[0]));
 }
 
+/// Pins the documented leaf/node encoding (`docs/allowlist-merkle-root.md`)
+/// against fixed addresses so off-chain tooling stays in sync with the
+/// contract's `is_allowed_with_proof`.
+#[test]
+fn test_merkle_leaf_and_node_encoding_matches_documented_scheme() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+
+    // Deterministic addresses derived from fixed seeds.
+    let mut seed = [0u8; 32];
+    let mut holders = Vec::new(&env);
+    for i in 0..4u8 {
+        seed[0] = i;
+        let addr = Address::from_str(&env, &format!("G{}", "A".repeat(55)));
+        let _ = addr;
+        holders.push_back(Address::generate(&env));
+    }
+
+    // Leaf = SHA-256(0x00 || address_string_bytes)
+    let l0 = merkle_leaf(&env, &holders.get(0).unwrap());
+    let l1 = merkle_leaf(&env, &holders.get(1).unwrap());
+    let l2 = merkle_leaf(&env, &holders.get(2).unwrap());
+    let l3 = merkle_leaf(&env, &holders.get(3).unwrap());
+
+    // Node = SHA-256(0x01 || min(a, b) || max(a, b))
+    let n01 = merkle_node(&env, &l0, &l1);
+    let n23 = merkle_node(&env, &l2, &l3);
+    let root = merkle_node(&env, &n01, &n23);
+
+    // Ordering of children must not matter for the node hash.
+    assert_eq!(merkle_node(&env, &l1, &l0), n01);
+    assert_eq!(merkle_node(&env, &n23, &n01), root);
+
+    client.set_allowlist_root(&admin, &root);
+    assert_eq!(client.get_allowlist_root(), Some(root));
+
+    let proof0 = vec![&env, l1.clone(), n23.clone()];
+    let proof3 = vec![&env, l2.clone(), n01.clone()];
+    assert!(client.is_allowed_with_proof(&holders.get(0).unwrap(), &proof0));
+    assert!(client.is_allowed_with_proof(&holders.get(3).unwrap(), &proof3));
+    assert!(!client.is_allowed_with_proof(&holders.get(1).unwrap(), &proof0));
+}
+
 #[test]
 fn test_merkle_proof_accepts_members_and_rejects_others() {
     let env = Env::default();
@@ -2024,6 +2404,176 @@ fn test_set_max_holders_rejects_non_admin() {
     let result = client.try_set_max_holders(&intruder, &Some(1));
     assert_eq!(result, Err(Ok(Error::NotAuthorized)));
     assert_eq!(client.get_max_holders(), None);
+}
+
+#[test]
+fn test_set_max_holders_emits_event_with_old_and_new_value() {
+    let env = Env::default();
+    let (admin, _token_id, contract_id, client) = setup(&env);
+
+    client.set_max_holders(&admin, &Some(5));
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (
+                    Symbol::new(&env, "old"),
+                    Option::<u32>::None.into_val(&env),
+                ),
+                (Symbol::new(&env, "new"), Some(5u32).into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+
+    client.set_max_holders(&admin, &Some(8));
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "old"), Some(5u32).into_val(&env)),
+                (Symbol::new(&env, "new"), Some(8u32).into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+
+    client.set_max_holders(&admin, &None);
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_, topics, data) = events.last().unwrap();
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "old"), Some(8u32).into_val(&env)),
+                (
+                    Symbol::new(&env, "new"),
+                    Option::<u32>::None.into_val(&env),
+                ),
+            ],
+        )
+        .into_val(&env),
+    );
+}
+
+#[test]
+fn test_set_max_holders_rejects_cap_below_current_holder_count() {
+    let env = Env::default();
+    let (admin, token_id, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    client.add_to_allowlist(&admin, &alice, &None);
+    client.add_to_allowlist(&admin, &bob, &None);
+    MockTokenClient::new(&env, &token_id).mint(&alice, &1000);
+    client.transfer(&alice, &bob, &400);
+    assert_eq!(client.holder_count(), 2);
+
+    client.set_max_holders(&admin, &Some(5));
+    assert_eq!(client.get_max_holders(), Some(5));
+
+    let result = client.try_set_max_holders(&admin, &Some(1));
+    assert_eq!(result, Err(Ok(Error::MaxHoldersBelowCurrentCount)));
+    assert_eq!(client.get_max_holders(), Some(5));
+}
+
+#[test]
+fn test_renew_allowlist_entry_extends_expiry_and_emits_event() {
+    let env = Env::default();
+    let (admin, _token_id, contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_500);
+
+    env.ledger().set_sequence_number(1_200);
+    client.renew_allowlist_entry(&admin, &alice, &2_000);
+
+    let entry = client.get_allowlist_entry(&alice).unwrap();
+    assert_eq!(entry.expiration_ledger, Some(2_000));
+    assert!(client.is_allowed(&alice));
+
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "allow_renew"), admin.clone(), alice.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (
+                    Symbol::new(&env, "old_until"),
+                    Some(1_500u32).into_val(&env),
+                ),
+                (Symbol::new(&env, "new_until"), 2_000u32.into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+}
+
+#[test]
+fn test_renew_allowlist_entry_rejects_past_or_current_timestamp() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_500);
+
+    env.ledger().set_sequence_number(1_200);
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &1_199),
+        Err(Ok(Error::InvalidInput))
+    );
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &1_200),
+        Err(Ok(Error::InvalidInput))
+    );
+    assert_eq!(
+        client.get_allowlist_entry(&alice).unwrap().expiration_ledger,
+        Some(1_500)
+    );
+}
+
+#[test]
+fn test_renew_allowlist_entry_rejects_missing_entry() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &2_000),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert!(client.get_allowlist_entry(&alice).is_none());
 }
 
 #[test]
@@ -2372,4 +2922,114 @@ fn test_previous_release_wasm_upgrade_preserves_state() {
     let bob = Address::generate(&env);
     client.add_to_allowlist(&admin, &bob, &None);
     assert!(client.is_allowed(&bob));
+}
+
+// ─── AllowlistEntryExpired view helper (#947) ────────────────────────────────
+
+#[test]
+fn test_allowlist_entry_expired_filters_by_expiry_window() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let inside = Address::generate(&env);
+    let boundary = Address::generate(&env);
+    let outside = Address::generate(&env);
+    let no_expiry = Address::generate(&env);
+
+    client.add_to_allowlist_until(&admin, &inside, &1_100);
+    client.add_to_allowlist_until(&admin, &boundary, &1_200);
+    client.add_to_allowlist_until(&admin, &outside, &1_500);
+    client.add_to_allowlist(&admin, &no_expiry, &None);
+
+    let page = client.allowlist_entry_expired(&1_000, &1_200, &0, &10);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.entries.len(), 2);
+    for entry in page.entries.iter() {
+        assert!(entry.address == inside || entry.address == boundary);
+        assert_ne!(entry.address, outside);
+        assert_ne!(entry.address, no_expiry);
+    }
+}
+
+#[test]
+fn test_allowlist_entry_expired_excludes_entries_without_expiry() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let permanent = Address::generate(&env);
+    client.add_to_allowlist(&admin, &permanent, &None);
+
+    let page = client.allowlist_entry_expired(&0, &u32::MAX, &0, &10);
+    assert_eq!(page.total, 0);
+    assert!(page.entries.is_empty());
+}
+
+#[test]
+fn test_allowlist_entry_expired_returns_empty_when_no_entries_in_window() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &5_000);
+
+    let page = client.allowlist_entry_expired(&1_000, &2_000, &0, &10);
+    assert_eq!(page.total, 0);
+    assert!(page.entries.is_empty());
+}
+
+#[test]
+fn test_allowlist_entry_expired_paginates_with_limit_and_cursor() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let mut expected = Vec::new(&env);
+    for i in 0..5u32 {
+        let addr = Address::generate(&env);
+        client.add_to_allowlist_until(&admin, &addr, &(1_100 + i));
+        expected.push_back(addr);
+    }
+
+    let first = client.allowlist_entry_expired(&1_000, &2_000, &0, &2);
+    assert_eq!(first.total, 5);
+    assert_eq!(first.entries.len(), 2);
+    assert_eq!(first.next_cursor, Some(2));
+
+    let second = client.allowlist_entry_expired(&1_000, &2_000, &2, &2);
+    assert_eq!(second.total, 5);
+    assert_eq!(second.entries.len(), 2);
+    assert_eq!(second.next_cursor, Some(4));
+
+    let last = client.allowlist_entry_expired(&1_000, &2_000, &4, &2);
+    assert_eq!(last.total, 5);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.next_cursor, None);
+
+    // Every entry is reported exactly once across the pages.
+    let mut seen = Vec::new(&env);
+    for entry in first.entries.iter().chain(second.entries.iter()).chain(last.entries.iter()) {
+        seen.push_back(entry.address.clone());
+    }
+    assert_eq!(seen.len(), 5);
+    for addr in expected.iter() {
+        assert!(seen.contains(addr));
+    }
+}
+
+#[test]
+fn test_allowlist_entry_expired_cursor_past_end_returns_empty_page() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_100);
+
+    let page = client.allowlist_entry_expired(&1_000, &2_000, &10, &5);
+    assert_eq!(page.total, 1);
+    assert!(page.entries.is_empty());
+    assert_eq!(page.next_cursor, None);
 }

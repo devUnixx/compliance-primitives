@@ -8,5 +8,11 @@ publish = false
 name = "benchmark"
 path = "benchmark.rs"
 
+[[bin]]
+name = "merkle-allowlist-root"
+path = "merkle_allowlist_root.rs"
+
 [dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+sha2 = "0.10"
+hex = "0.4"

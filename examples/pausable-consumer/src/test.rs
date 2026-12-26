@@ -149,3 +149,59 @@ fn test_events_emitted_on_pause_and_unpause() {
         ]
     );
 }
+
+#[test]
+fn test_scoped_pause_blocks_only_scoped_method() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+
+    // Pause only the Mint scope
+    client.pause_scope(&admin, &Symbol::new(&env, "Mint"));
+    assert!(client.is_scope_paused(&Symbol::new(&env, "Mint")));
+    assert!(!client.is_paused());
+
+    // Scoped method is blocked
+    assert_eq!(
+        client.try_mint_value(&admin, &10),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    // Unscoped method still succeeds
+    client.set_value(&admin, &7);
+    assert_eq!(client.get_value(), 7);
+}
+
+#[test]
+fn test_scoped_unpause_restores_scoped_method() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+
+    let mint = Symbol::new(&env, "Mint");
+    client.pause_scope(&admin, &mint);
+    assert_eq!(
+        client.try_mint_value(&admin, &10),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    client.unpause_scope(&admin, &mint);
+    assert!(!client.is_scope_paused(&mint));
+
+    client.mint_value(&admin, &10);
+    assert_eq!(client.get_value(), 10);
+}
+
+#[test]
+fn test_global_pause_blocks_scoped_method() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+
+    client.pause(&admin);
+    assert!(client.is_paused());
+
+    // Global pause blocks the scoped method even though the scope itself is not paused
+    assert!(!client.is_scope_paused(&Symbol::new(&env, "Mint")));
+    assert_eq!(
+        client.try_mint_value(&admin, &10),
+        Err(Ok(Error::ContractPaused))
+    );
+}

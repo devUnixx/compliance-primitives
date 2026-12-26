@@ -20,9 +20,21 @@ seconds per ledger) before it can be committed.
 	the pending proposal.
 
 All three functions require the current issuer. A compliance officer cannot
-propose, commit, or cancel an upgrade. `propose_upgrade` emits the compact
-`upgprop` event and `commit_upgrade` emits `upgcommit`; cancellation emits no
-event.
+propose, commit, or cancel an upgrade.
+
+### Events
+
+| Step | Function | Event | Payload |
+| --- | --- | --- | --- |
+| Propose | `propose_upgrade(issuer, new_wasm_hash, delay_ledgers)` | `upgprop` | `new_wasm_hash`, `activated_at` |
+| Cancel | `cancel_upgrade(issuer)` | `upgcancel` | `new_wasm_hash` |
+| Commit | `commit_upgrade(issuer)` | `upgcommit` | `new_wasm_hash` |
+
+Each event is emitted only after the call succeeds: a rejected proposal (delay
+below the minimum), a cancellation with no pending proposal, or an early commit
+emits nothing. Off-chain monitors can therefore watch `upgprop` to start the
+review window, `upgcancel` to close it without an upgrade, and `upgcommit` to
+confirm the new Wasm is live.
 
 ## Storage Compatibility
 
@@ -52,11 +64,25 @@ upgrade, which is subject to the same minimum delay.
 
 ## Testing the Upgrade Path
 
-The contract tests cover issuer-only authorization, rejection below the
-minimum delay, acceptance at the minimum, early-commit rejection, and
-cancellation. Before a production upgrade, rehearse the complete upload,
-proposal, monitoring, cancellation/commit, and post-upgrade storage checks on
-testnet.
+The contract tests cover the full propose/commit/cancel path:
+
+- **Authorization**: `propose_upgrade`, `commit_upgrade`, and `cancel_upgrade`
+	all reject callers other than the current issuer, including a compliance
+	officer.
+- **Minimum delay**: `propose_upgrade` rejects a `delay_ledgers` below
+	`MIN_UPGRADE_DELAY_LEDGERS` and accepts one exactly at the minimum.
+- **Proposal replacement**: a second `propose_upgrade` overwrites the pending
+	proposal and its `activated_at`.
+- **Early commit**: `commit_upgrade` fails while the ledger sequence is below
+	`activated_at`, and succeeds once it reaches `activated_at`.
+- **Cancellation**: `cancel_upgrade` clears the pending proposal, after which
+	`commit_upgrade` fails and a new proposal can be made.
+- **Events**: `upgprop`, `upgcancel`, and `upgcommit` are emitted with the
+	expected payloads on success, and no event is emitted on a rejected call.
+- **Storage**: issuer and jurisdiction mappings are unchanged after a commit.
+
+Before a production upgrade, rehearse the complete upload, proposal,
+monitoring, cancellation/commit, and post-upgrade storage checks on testnet.
 
 ## Future Enhancements
 

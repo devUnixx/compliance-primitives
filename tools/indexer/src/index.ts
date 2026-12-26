@@ -5,10 +5,14 @@
  * Subcommands:
  *   start   (default) — start the indexer poll loop
  *   query   — query indexed compliance events by address
+ *   history — full compliance history for an address across all contracts
+ *   export  — export indexed events (e.g. `export --format csv`)
  *
  * Usage:
  *   node dist/index.js start
  *   node dist/index.js query --address G...
+ *   node dist/index.js history --address G...
+ *   node dist/index.js export --format csv
  *   npm run start
  *   npm run query -- --address G...
  *
@@ -28,11 +32,12 @@
 
 import process from "node:process";
 import { loadConfig } from "./config.js";
-import { ComplianceDb } from "./db.js";
 import { HealthServer } from "./health.js";
 import { Indexer } from "./indexer.js";
+import { createLogger } from "./logger.js";
 import { runQuery } from "./query.js";
 import { SorobanRpc } from "./rpc.js";
+import { createStorage, describeStorageTarget } from "./storage/index.js";
 
 async function dryRun(): Promise<void> {
   console.log("=== compliance-indexer dry-run ===\n");
@@ -49,7 +54,8 @@ async function dryRun(): Promise<void> {
   console.log("Config:");
   console.log(`  RPC URL:          ${config.rpcUrl}`);
   console.log(`  Network:          ${config.networkPassphrase}`);
-  console.log(`  DB path:          ${config.dbPath}`);
+  console.log(`  Storage backend:  ${config.storageBackend}`);
+  console.log(`  Storage target:   ${describeStorageTarget(config)}`);
   console.log(`  Poll interval:    ${config.pollIntervalMs}ms`);
   console.log(`  Start ledger:     ${config.startLedger}`);
   const contracts: [string, string][] = [
@@ -91,7 +97,8 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig();
-  const db = await ComplianceDb.open(config.dbPath);
+  const storage = createStorage(config);
+  await storage.init();
 
   // Start the health/metrics HTTP server if HEALTH_PORT is configured.
   let health: HealthServer | undefined;
@@ -101,18 +108,17 @@ async function main(): Promise<void> {
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       throw new Error(`Invalid HEALTH_PORT: ${healthPortRaw} — must be a TCP port number (1–65535)`);
     }
-    health = new HealthServer(db, { port });
+    health = new HealthServer(storage, { port });
     health.start();
   }
 
-  const indexer = new Indexer(config, db, health);
+  const indexer = new Indexer(config, storage, health);
 
   function shutdown(signal: string): void {
-    console.log(`\nReceived ${signal}, shutting down…`);
+    logger.info("shutting down", { signal });
     indexer.stop();
     health?.stop();
-    db.close();
-    process.exit(0);
+    void storage.close().finally(() => process.exit(0));
   }
 
   process.on("SIGINT", () => shutdown("SIGINT"));
@@ -129,11 +135,36 @@ if (subcommand === "query") {
     console.error("Fatal:", err);
     process.exit(1);
   });
+} else if (subcommand === "history") {
+  runHistory(process.argv.slice(3)).catch((err) => {
+    console.error("Fatal:", err);
+    process.exit(1);
+  });
+} else if (subcommand === "export") {
+  runExport(process.argv.slice(3)).catch((err) => {
+    console.error("Fatal:", err);
+    process.exit(1);
+  });
 } else {
   // Default: start the indexer (also handles explicit "start", no subcommand,
   // or `--dry-run`)
   main().catch((err) => {
-    console.error("Fatal:", err);
+    // The logger may not exist yet if config loading failed, so fall back to
+    // stderr in that case.
+    let logger;
+    try {
+      logger = createLogger({ json: loadConfig().logJson });
+    } catch {
+      logger = undefined;
+    }
+    if (logger) {
+      logger.error("fatal error", {
+        error: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      });
+    } else {
+      console.error("Fatal:", err);
+    }
     process.exit(1);
   });
 }

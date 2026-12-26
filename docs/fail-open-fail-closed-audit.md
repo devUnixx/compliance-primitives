@@ -222,6 +222,23 @@ registered, `check_address`/`check_all`/`batch_check` return
 `Err(NoChecksRegistered)` rather than silently passing or failing.  This is a
 fail-closed misconfiguration guard at the aggregation layer.
 
+**Callee traps/panics**: if a configured source contract (denylist gate,
+jurisdiction flag, or circuit-breaker) traps — for example because it panics on
+malformed state, is not deployed at the configured address, or its own
+cross-contract call fails — the aggregator's cross-contract call traps as well.
+Soroban rolls back the entire invocation, so no return value is produced and
+`check_address`/`check_all`/`batch_check` can never return `all_passed = true`
+on the strength of a panicking source.  This is **fail-closed**: a broken or
+hostile source contract blocks the transfer rather than being silently skipped
+or treated as passing.
+
+**Classification**: ✅ **Fail-closed** (trap propagates; no `all_passed = true`)
+
+**Test coverage**: the negative test
+`compliance-aggregator::tests::test_panicking_source_contract_traps` configures
+a mock source contract that panics and asserts that the aggregator call traps
+rather than returning a passing result.
+
 ---
 
 ## `policy-engine` composed behaviour
