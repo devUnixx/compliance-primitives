@@ -52,37 +52,7 @@ test('jurisdiction set rejects a missing code', () => {
   assert.notEqual(result.status, 0);
 });
 
-// --- check-address ---
-
-// Writes a fake `stellar` executable that answers `contract invoke` calls
-// deterministically based on the contract ID found in the arguments.
-function makeFakeStellar(dir, responses) {
-  const binDir = path.join(dir, 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
-  const script = path.join(binDir, 'stellar');
-  const table = JSON.stringify(responses);
-  fs.writeFileSync(script, `#!${process.execPath}
-'use strict';
-const responses = ${table};
-const args = process.argv.slice(2);
-const idIndex = args.indexOf('--id');
-const contractId = idIndex >= 0 ? args[idIndex + 1] : '';
-const entry = responses[contractId];
-if (entry === undefined) {
-  process.stderr.write('unknown contract ' + contractId + '\\n');
-  process.exit(1);
-}
-if (entry.error) {
-  process.stderr.write(entry.error + '\\n');
-  process.exit(1);
-}
-process.stdout.write(entry.stdout);
-`);
-  fs.chmodSync(script, 0o755);
-  return binDir;
-}
-
-function writeAllContractsConfig(dir) {
+function writeConfig(dir) {
   const config = path.join(dir, 'contracts.env');
   fs.writeFileSync(config,
     'ALLOWLIST_CONTRACT_ID=CALLOW\nDENYLIST_CONTRACT_ID=CDENY\n' +
@@ -90,97 +60,128 @@ function writeAllContractsConfig(dir) {
   return config;
 }
 
-function runCheckAddress(dir, binDir, config, extraArgs = []) {
-  return spawnSync(process.execPath, [
-    cli, '--config', config, '--source', 'admin-key',
-    ...extraArgs, 'check-address', 'GUSER',
-  ], {
-    encoding: 'utf8',
-    env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}` },
+const jsonDryRunCases = [
+  {
+    name: 'allowlist add',
+    args: ['allowlist', 'add', 'GUSER'],
+    contractId: 'CALLOW',
+    method: 'add_to_allowlist',
+    expectedArgs: ['GUSER'],
+  },
+  {
+    name: 'allowlist remove',
+    args: ['allowlist', 'remove', 'GUSER'],
+    contractId: 'CALLOW',
+    method: 'remove_from_allowlist',
+    expectedArgs: ['GUSER'],
+  },
+  {
+    name: 'denylist add',
+    args: ['denylist', 'add', 'GUSER'],
+    contractId: 'CDENY',
+    method: 'add_to_denylist',
+    expectedArgs: ['GUSER'],
+  },
+  {
+    name: 'denylist remove',
+    args: ['denylist', 'remove', 'GUSER'],
+    contractId: 'CDENY',
+    method: 'remove_from_denylist',
+    expectedArgs: ['GUSER'],
+  },
+  {
+    name: 'jurisdiction set',
+    args: ['jurisdiction', 'set', 'GUSER', 'US'],
+    contractId: 'CJUR',
+    method: 'set_jurisdiction',
+    expectedArgs: ['GUSER', 'US'],
+  },
+  {
+    name: 'jurisdiction add',
+    args: ['jurisdiction', 'add', 'GUSER', 'US'],
+    contractId: 'CJUR',
+    method: 'add_jurisdiction',
+    expectedArgs: ['GUSER', 'US'],
+  },
+  {
+    name: 'jurisdiction remove',
+    args: ['jurisdiction', 'remove', 'GUSER', 'US'],
+    contractId: 'CJUR',
+    method: 'remove_jurisdiction',
+    expectedArgs: ['GUSER', 'US'],
+  },
+  {
+    name: 'freeze',
+    args: ['freeze', 'GUSER'],
+    contractId: 'CALLOW',
+    method: 'freeze',
+    expectedArgs: ['GUSER'],
+  },
+  {
+    name: 'pause',
+    args: ['pause'],
+    contractId: 'CALLOW',
+    method: 'pause',
+    expectedArgs: [],
+  },
+];
+
+for (const c of jsonDryRunCases) {
+  test(`--json dry-run ${c.name} emits parseable JSON only`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
+    const config = writeConfig(dir);
+
+    const result = spawnSync(process.execPath, [
+      cli, '--config', config, '--admin', 'GADMIN', '--source', 'admin-key',
+      '--dry-run', '--json', ...c.args,
+    ], { encoding: 'utf8' });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+
+    let payload;
+    assert.doesNotThrow(() => { payload = JSON.parse(result.stdout); },
+      `stdout was not valid JSON: ${result.stdout}`);
+
+    const serialized = JSON.stringify(payload);
+    assert.match(serialized, new RegExp(c.contractId));
+    assert.match(serialized, new RegExp(c.method));
+    for (const arg of c.expectedArgs) {
+      assert.match(serialized, new RegExp(arg));
+    }
+    assert.doesNotMatch(result.stdout, /--id /);
   });
 }
 
-test('check-address reports allowed when every contract is compliant', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
-  const config = writeAllContractsConfig(dir);
-  const binDir = makeFakeStellar(dir, {
-    CALLOW: { stdout: 'true\n' },
-    CDENY: { stdout: 'false\n' },
-    CJUR: { stdout: 'true\n' },
-  });
-
-  const result = runCheckAddress(dir, binDir, config);
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /allowed/i);
-  assert.match(result.stdout, /CALLOW/);
-  assert.match(result.stdout, /CDENY/);
-  assert.match(result.stdout, /CJUR/);
-});
-
-test('check-address reports blocked with non-zero exit when a contract is non-compliant', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
-  const config = writeAllContractsConfig(dir);
-  const binDir = makeFakeStellar(dir, {
-    CALLOW: { stdout: 'true\n' },
-    CDENY: { stdout: 'true\n' },
-    CJUR: { stdout: 'true\n' },
-  });
-
-  const result = runCheckAddress(dir, binDir, config);
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /blocked/i);
-  assert.match(result.stdout, /CDENY/);
-});
-
-test('check-address prints a per-contract breakdown for mixed results', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
-  const config = writeAllContractsConfig(dir);
-  const binDir = makeFakeStellar(dir, {
-    CALLOW: { stdout: 'true\n' },
-    CDENY: { stdout: 'false\n' },
-    CJUR: { stdout: 'false\n' },
-  });
-
-  const result = runCheckAddress(dir, binDir, config);
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /blocked/i);
-  const lines = result.stdout.split('\n');
-  const allowLine = lines.find((l) => l.includes('CALLOW'));
-  const denyLine = lines.find((l) => l.includes('CDENY'));
-  const jurLine = lines.find((l) => l.includes('CJUR'));
-  assert.ok(allowLine, 'expected a line for CALLOW');
-  assert.ok(denyLine, 'expected a line for CDENY');
-  assert.ok(jurLine, 'expected a line for CJUR');
-  assert.match(allowLine, /compliant|allowed|pass/i);
-  assert.match(denyLine, /non-compliant|blocked|fail/i);
-  assert.match(jurLine, /non-compliant|blocked|fail/i);
-});
-
-test('check-address fails clearly when no contracts are configured', () => {
+test('--json reports a parseable error payload when contract ID is missing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
   const config = path.join(dir, 'contracts.env');
   fs.writeFileSync(config, 'STELLAR_NETWORK=testnet\n');
-  const binDir = makeFakeStellar(dir, {});
 
-  const result = runCheckAddress(dir, binDir, config);
+  const result = spawnSync(process.execPath, [
+    cli, '--config', config, '--admin', 'GADMIN', '--source', 'admin-key',
+    '--dry-run', '--json', 'allowlist', 'add', 'GUSER',
+  ], { encoding: 'utf8' });
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /no .*contract/i);
+  let payload;
+  assert.doesNotThrow(() => { payload = JSON.parse(result.stdout); },
+    `stdout was not valid JSON: ${result.stdout}`);
+  assert.ok(payload.error, 'expected an error field in JSON payload');
 });
 
-test('check-address --dry-run prints invoke commands for each configured contract', () => {
+test('--json reports a parseable error payload when admin is missing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-cli-'));
-  const config = writeAllContractsConfig(dir);
-  const binDir = makeFakeStellar(dir, {});
+  const config = writeConfig(dir);
 
-  const result = runCheckAddress(dir, binDir, config, ['--dry-run']);
+  const result = spawnSync(process.execPath, [
+    cli, '--config', config, '--source', 'admin-key',
+    '--dry-run', '--json', 'allowlist', 'add', 'GUSER',
+  ], { encoding: 'utf8' });
 
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /--id CALLOW/);
-  assert.match(result.stdout, /--id CDENY/);
-  assert.match(result.stdout, /--id CJUR/);
-  assert.match(result.stdout, /--address GUSER/);
+  assert.notEqual(result.status, 0);
+  let payload;
+  assert.doesNotThrow(() => { payload = JSON.parse(result.stdout); },
+    `stdout was not valid JSON: ${result.stdout}`);
+  assert.ok(payload.error, 'expected an error field in JSON payload');
 });

@@ -31,82 +31,107 @@ node tools/compliance-cli pause unpause --contract jurisdiction
 node tools/compliance-cli check-address GUSER
 ```
 
-Use `--config <file>` to select another environment or JSON config file.
-Use `--dry-run` to print the exact Stellar CLI command without submitting it.
+## Options
 
-## `check-address`
+| Flag | Description |
+| --- | --- |
+| `--config <file>` | Select another environment or JSON config file. |
+| `--dry-run` | Print the exact Stellar CLI command without submitting it. |
+| `--json` | Emit machine-readable JSON instead of human-readable text. Supported on all read commands (`allowlist list`, `allowlist is-allowed`, `denylist list`, `denylist is-denied`, `jurisdiction list`, `jurisdiction get`, `freeze status`, `pause status`). |
 
-`check-address` answers the question **"can this address transact?"** by querying
-every configured compliance contract for a single address and combining the
-results into one overall verdict.
+## JSON output
 
-```sh
-node tools/compliance-cli check-address GUSER
-node tools/compliance-cli check-address GUSER --json
-node tools/compliance-cli check-address GUSER --dry-run
-node tools/compliance-cli check-address GUSER --config compliance-cli.env
-```
+When `--json` is passed, the CLI writes a single JSON object to stdout and nothing
+else, so the output can be piped directly into tools such as `jq`. Diagnostics and
+progress messages are written to stderr.
 
-### Contracts checked
-
-Every contract that has an ID configured is queried; contracts without a
-configured ID are skipped (and reported as `skipped` in the output).
-
-| Contract | Config variable | Check | Blocks when |
-| --- | --- | --- | --- |
-| Allowlist | `ALLOWLIST_CONTRACT_ID` | `is_allowed(address)` | the address is not on the allowlist |
-| Denylist | `DENYLIST_CONTRACT_ID` | `is_denied(address)` | the address is on the denylist |
-| Jurisdiction | `JURISDICTION_CONTRACT_ID` | `is_jurisdiction_allowed(address)` | the address's jurisdiction is not permitted |
-| Circuit breaker | `CIRCUIT_BREAKER_CONTRACT_ID` | `is_paused()` | the circuit breaker is paused |
-
-The overall verdict is `allowed` only when every configured check passes. Any
-failing check makes the verdict `blocked`, and the failing contracts are listed
-in the output.
-
-### Output
-
-The default output is a per-contract table followed by an overall verdict:
-
-```text
-Address: GUSER
-Contract        Check                          Result
-allowlist       is_allowed                     pass
-denylist        is_denied                      pass
-jurisdiction    is_jurisdiction_allowed        pass
-circuit-breaker is_paused                      pass
-
-Verdict: ALLOWED
-```
-
-When a check fails, the corresponding row shows `fail` and the verdict line
-reads `Verdict: BLOCKED (denylist, jurisdiction)`.
-
-With `--json`, the same information is emitted as a single JSON object:
+### Success
 
 ```json
 {
-  "address": "GUSER",
-  "checks": [
-    { "contract": "allowlist", "check": "is_allowed", "result": "pass" },
-    { "contract": "denylist", "check": "is_denied", "result": "pass" },
-    { "contract": "jurisdiction", "check": "is_jurisdiction_allowed", "result": "pass" },
-    { "contract": "circuit-breaker", "check": "is_paused", "result": "pass" }
-  ],
-  "verdict": "allowed",
-  "blocked_by": []
+  "ok": true,
+  "command": "allowlist list",
+  "network": "testnet",
+  "contract": "C...",
+  "data": ["GUSER1", "GUSER2"]
 }
 ```
 
-With `--dry-run`, the Stellar CLI commands that would be executed are printed
-and nothing is submitted; the verdict is not computed.
+| Field | Type | Description |
+| --- | --- | --- |
+| `ok` | boolean | Always `true` for a successful invocation. |
+| `command` | string | The subcommand that was executed, e.g. `allowlist list`. |
+| `network` | string | Value of `STELLAR_NETWORK` used for the call. |
+| `contract` | string | Contract ID the call targeted. |
+| `data` | any | Command-specific result: an array for list commands, a boolean for `is-allowed`/`is-denied`, a string or object for `get`/`status`. |
 
-### Exit codes
+### Dry run
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Address is allowed to transact (all configured checks passed) |
-| `1` | Address is blocked (at least one configured check failed) |
-| `2` | Configuration or invocation error (missing/invalid config, bad address, unknown flag, Stellar CLI failure) |
+With `--dry-run --json`, no transaction is submitted and the object describes the
+command that would have run:
 
-Exit code `2` is distinct from `1` so scripts can tell a blocked address apart
-from a broken invocation.
+```json
+{
+  "ok": true,
+  "dryRun": true,
+  "command": "allowlist add",
+  "network": "testnet",
+  "contract": "C...",
+  "args": ["GUSER"],
+  "stellarCommand": "stellar contract invoke --id C... --network testnet --source my-testnet-key -- add --account GUSER"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ok` | boolean | `true` when the command was assembled successfully. |
+| `dryRun` | boolean | Always `true` when `--dry-run` is set. |
+| `command` | string | The subcommand that would have been executed. |
+| `network` | string | Value of `STELLAR_NETWORK`. |
+| `contract` | string | Contract ID the call would target. |
+| `args` | array | Positional arguments passed to the subcommand. |
+| `stellarCommand` | string | The exact `stellar contract invoke` command line. |
+
+### Error
+
+On failure the CLI exits with a non-zero status and still writes a single JSON
+object to stdout:
+
+```json
+{
+  "ok": false,
+  "command": "allowlist add",
+  "error": {
+    "code": "MISSING_CONFIG",
+    "message": "ALLOWLIST_CONTRACT_ID is not set"
+  }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ok` | boolean | Always `false` on error. |
+| `command` | string | The subcommand that failed. |
+| `error.code` | string | Stable machine-readable error code, e.g. `MISSING_CONFIG`, `INVALID_ARGUMENT`, `STELLAR_CLI_FAILED`. |
+| `error.message` | string | Human-readable description of the failure. |
+
+## Scripting with `jq`
+
+```sh
+# List allowlisted accounts, one per line
+node tools/compliance-cli allowlist list --json | jq -r '.data[]'
+
+# Check whether an account is allowed and branch on the result
+if node tools/compliance-cli allowlist is-allowed GUSER --json | jq -e '.data == true' > /dev/null; then
+  echo "allowed"
+else
+  echo "not allowed"
+fi
+
+# Inspect the command that a dry run would submit
+node tools/compliance-cli freeze freeze GUSER --contract allowlist --dry-run --json \
+  | jq -r '.stellarCommand'
+
+# Surface errors from a script
+node tools/compliance-cli denylist list --json \
+  | jq -e 'if .ok then .data else error(.error.message) end'

@@ -7,12 +7,29 @@
 #
 # Usage:
 #   scripts/deploy-all.sh [--config <path>] [--output <path>]
+#                         [--network <testnet|futurenet|local>]
 #
-# Config file keys (all optional except network/source):
-#   network        Stellar network to target (testnet | mainnet | futurenet)
+# Options:
+#   --config <path>    JSON config file (default: scripts/deploy-config.json)
+#   --output <path>    Where to write deployed contract IDs (default: deployed-ids.json)
+#   --network <name>   Target network: testnet | futurenet | local.
+#                      Overrides the config file's .network value. Defaults to
+#                      the config file's .network value, or "testnet" if unset.
+#                      When the config does not set rpc_url / network_passphrase,
+#                      the defaults for the selected network are used:
+#                        testnet   -> https://soroban-testnet.stellar.org
+#                                     'Test SDF Network ; September 2015'
+#                        futurenet -> https://rpc-futurenet.stellar.org
+#                                     'Test SDF Future Network ; October 2022'
+#                        local     -> http://localhost:8000
+#                                     'Standalone Network ; February 2017'
+#
+# Config file keys (all optional except source):
+#   network        Stellar network to target (testnet | futurenet | local)
 #   source         Stellar CLI identity name used to sign transactions
 #   rpc_url        Custom RPC URL (overrides the network default)
-#   network_passphrase  Custom network passphrase (required when rpc_url is set)
+#   network_passphrase  Custom network passphrase (overrides the network default)
+=======
 #
 # Requires: stellar-cli, jq
 set -euo pipefail
@@ -25,6 +42,7 @@ cd "$REPO_ROOT"
 # ---------------------------------------------------------------------------
 CONFIG_FILE="scripts/deploy-config.json"
 OUTPUT_FILE="deployed-ids.json"
+NETWORK_OVERRIDE=""
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -33,9 +51,25 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)  CONFIG_FILE="$2"; shift 2 ;;
     --output)  OUTPUT_FILE="$2"; shift 2 ;;
+    --network) NETWORK_OVERRIDE="$2"; shift 2 ;;
+    --network=*) NETWORK_OVERRIDE="${1#*=}"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+
+validate_network() {
+  case "$1" in
+    testnet|futurenet|local) return 0 ;;
+    *)
+      echo "error: unsupported network '$1' (expected: testnet | futurenet | local)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [ -n "$NETWORK_OVERRIDE" ]; then
+  validate_network "$NETWORK_OVERRIDE"
+fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
   echo "error: config file not found at $CONFIG_FILE" >&2
@@ -57,10 +91,34 @@ jq_optional() {
   echo "${val:-$default}"
 }
 
-NETWORK="$(jq_required '.network')"
 SOURCE_IDENTITY="$(jq_required '.source')"
-RPC_URL="$(jq_optional '.rpc_url')"
-NETWORK_PASSPHRASE="$(jq_optional '.network_passphrase')"
+
+# Resolve the target network: --network flag > config .network > testnet
+if [ -n "$NETWORK_OVERRIDE" ]; then
+  NETWORK="$NETWORK_OVERRIDE"
+else
+  NETWORK="$(jq_optional '.network' 'testnet')"
+  validate_network "$NETWORK"
+fi
+
+# Default RPC URL / passphrase per network (overridable via config)
+case "$NETWORK" in
+  testnet)
+    DEFAULT_RPC_URL="https://soroban-testnet.stellar.org"
+    DEFAULT_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
+    ;;
+  futurenet)
+    DEFAULT_RPC_URL="https://rpc-futurenet.stellar.org"
+    DEFAULT_NETWORK_PASSPHRASE="Test SDF Future Network ; October 2022"
+    ;;
+  local)
+    DEFAULT_RPC_URL="http://localhost:8000"
+    DEFAULT_NETWORK_PASSPHRASE="Standalone Network ; February 2017"
+    ;;
+esac
+
+RPC_URL="$(jq_optional '.rpc_url' "$DEFAULT_RPC_URL")"
+NETWORK_PASSPHRASE="$(jq_optional '.network_passphrase' "$DEFAULT_NETWORK_PASSPHRASE")"
 
 # Build the common stellar CLI flags
 STELLAR_FLAGS=(--source "$SOURCE_IDENTITY" --network "$NETWORK")

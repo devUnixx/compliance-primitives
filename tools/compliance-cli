@@ -24,7 +24,7 @@ Global options:
   --source <identity>   Stellar CLI signing identity
   --admin <address>     Address used for admin/issuer contract arguments
   --dry-run             Print the stellar invoke command without executing it
-  --json                Emit machine-readable JSON (check-address)
+  --json                Emit machine-readable JSON output on stdout
   --help                Show help
 
 Config format:
@@ -36,8 +36,22 @@ Config format:
   process.exitCode = exitCode;
 }
 
-function fail(message) {
-  process.stderr.write(`compliance-cli: ${message}\n`);
+function fail(message, options) {
+  if (options && options.json) {
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      command: options.command || null,
+      contractId: options.contractId || null,
+      network: options.network || null,
+      source: options.source || null,
+      dryRun: Boolean(options.dryRun),
+      args: options.args || null,
+      result: null,
+      error: message,
+    }) + '\n');
+  } else {
+    process.stderr.write(`compliance-cli: ${message}\n`);
+  }
   process.exitCode = 1;
   return null;
 }
@@ -50,6 +64,8 @@ function parseArgs(argv) {
       out.help = true;
     } else if (arg === '--dry-run') {
       out.dryRun = true;
+    } else if (arg === '--json') {
+      out.json = true;
     } else if (arg.startsWith('--')) {
       const key = arg.slice(2);
       if (i + 1 >= argv.length) return fail(`missing value for --${key}`);
@@ -167,23 +183,88 @@ function idFor(config, kind) {
 }
 
 function invoke(options, contractId, args) {
-  if (!contractId) return fail(`contract ID is missing for ${args.contractName}`);
-
   const network = options.network || process.env.STELLAR_NETWORK || 'testnet';
   const source = options.source || process.env.STELLAR_SOURCE;
+  const json = Boolean(options.json);
+  const base = {
+    json,
+    command: null,
+    contractId: contractId || null,
+    network,
+    source: source || null,
+    dryRun: Boolean(options.dryRun),
+    args: args.methodAndArgs,
+  };
+
+  if (!contractId) return fail(`contract ID is missing for ${args.contractName}`, base);
+
   const command = ['stellar', 'contract', 'invoke', '--id', contractId];
   if (source) command.push('--source', source);
   command.push('--network', network, '--', ...args.methodAndArgs);
+  const commandString = command.map(shellQuote).join(' ');
+  base.command = commandString;
 
   if (options.dryRun) {
-    process.stdout.write(command.map(shellQuote).join(' ') + '\n');
+    if (json) {
+      process.stdout.write(JSON.stringify({
+        ok: true,
+        command: commandString,
+        commandArray: command,
+        contractId,
+        network,
+        source: source || null,
+        dryRun: true,
+        args: args.methodAndArgs,
+        result: null,
+      }) + '\n');
+    } else {
+      process.stdout.write(commandString + '\n');
+    }
     return true;
   }
-  if (!source) return fail('missing signing source: use --source or STELLAR_SOURCE');
+  if (!source) return fail('missing signing source: use --source or STELLAR_SOURCE', base);
 
-  const result = spawnSync(command[0], command.slice(1), { stdio: 'inherit' });
-  if (result.error) return fail(`failed to run stellar: ${result.error.message}`);
-  if (result.status !== 0) {
+  if (!json) {
+    const result = spawnSync(command[0], command.slice(1), { stdio: 'inherit' });
+    if (result.error) return fail(`failed to run stellar: ${result.error.message}`, base);
+    if (result.status !== 0) {
+      process.exitCode = result.status || 1;
+      return null;
+    }
+    return true;
+  }
+
+  const result = spawnSync(command[0], command.slice(1), { encoding: 'utf8' });
+  if (result.error) return fail(`failed to run stellar: ${result.error.message}`, base);
+
+  const stdout = result.stdout || '';
+  const stderr = result.stderr || '';
+  let parsed = null;
+  const trimmed = stdout.trim();
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (_) {
+      parsed = null;
+    }
+  }
+  const ok = result.status === 0;
+  process.stdout.write(JSON.stringify({
+    ok,
+    command: commandString,
+    contractId,
+    network,
+    source: source || null,
+    dryRun: false,
+    args: args.methodAndArgs,
+    result: {
+      status: result.status,
+      parsed,
+      stdout,
+      stderr,
+    },
+  }) + '\n');
+  if (!ok) {
     process.exitCode = result.status || 1;
     return null;
   }
@@ -316,12 +397,13 @@ function main(argv) {
   const options = getGlobal(argv);
   if (!options) return;
   if (options.help || options._.length === 0) return usage();
+  const json = Boolean(options.json);
 
   let config;
   try {
     config = loadConfig(options.config);
   } catch (error) {
-    return fail(`invalid config: ${error.message}`);
+    return fail(`invalid config: ${error.message}`, { json });
   }
   if (!config) return;
 
@@ -336,8 +418,8 @@ function main(argv) {
     const action = normalizeAction(rest.shift(), ['add', 'remove']);
     if (!action) return usage(1);
     const address = rest.shift();
-    if (!address) return fail('allowlist requires an address');
-    if (!admin) return fail('allowlist requires --admin or STELLAR_ADMIN');
+    if (!address) return fail('allowlist requires an address', { json });
+    if (!admin) return fail('allowlist requires --admin or STELLAR_ADMIN', { json });
     const method = action === 'add' ? 'add_to_allowlist' : 'remove_from_allowlist';
     const methodArgs = [method, '--admin', admin, '--address', address];
     if (action === 'add' && options['expiration-ledger']) {
@@ -351,8 +433,8 @@ function main(argv) {
     const action = normalizeAction(rest.shift(), ['add', 'remove']);
     if (!action) return usage(1);
     const address = rest.shift();
-    if (!address) return fail('denylist requires an address');
-    if (!admin) return fail('denylist requires --admin or STELLAR_ADMIN');
+    if (!address) return fail('denylist requires an address', { json });
+    if (!admin) return fail('denylist requires --admin or STELLAR_ADMIN', { json });
     const method = action === 'add' ? 'add_to_denylist' : 'remove_from_denylist';
     return invoke(options, idFor(config, 'denylist'),
       { contractName: 'denylist-gate', methodAndArgs: [method, '--admin', admin, '--address', address] });
@@ -364,7 +446,7 @@ function main(argv) {
     const address = rest.shift();
     const code = rest.shift();
     if (!address || !code) return usage(1);
-    if (!admin) return fail('jurisdiction requires --admin or STELLAR_ADMIN');
+    if (!admin) return fail('jurisdiction requires --admin or STELLAR_ADMIN', { json });
     let method = action === 'set' ? 'set_jurisdiction'
       : action === 'add' ? 'add_jurisdiction' : 'remove_jurisdiction';
     const methodArgs = [method, '--issuer', admin, '--address', address];
@@ -378,8 +460,8 @@ function main(argv) {
     if (!action) return usage(1);
     const address = rest.shift();
     const contract = options.contract || 'allowlist';
-    if (!address) return fail('freeze requires an address');
-    if (!admin) return fail('freeze requires --admin or STELLAR_ADMIN');
+    if (!address) return fail('freeze requires an address', { json });
+    if (!admin) return fail('freeze requires --admin or STELLAR_ADMIN', { json });
 
     if (contract === 'allowlist') {
       const method = action === 'freeze' ? 'freeze' : 'unfreeze';
@@ -394,14 +476,14 @@ function main(argv) {
       return invoke(options, idFor(config, 'circuit-breaker'),
         { contractName: 'circuit-breaker', methodAndArgs: methodArgs });
     }
-    return fail(`unknown freeze contract: ${contract}`);
+    return fail(`unknown freeze contract: ${contract}`, { json });
   }
 
   if (subcommand === 'pause') {
     const action = normalizeAction(rest.shift(), ['pause', 'unpause']);
     if (!action) return usage(1);
     const contract = options.contract || 'allowlist';
-    if (!admin) return fail('pause requires --admin or STELLAR_ADMIN');
+    if (!admin) return fail('pause requires --admin or STELLAR_ADMIN', { json });
     const kind = contract === 'denylist' ? 'denylist'
       : contract === 'jurisdiction' ? 'jurisdiction' : 'allowlist';
     const contractName = kind === 'denylist' ? 'denylist-gate'
@@ -411,17 +493,7 @@ function main(argv) {
       { contractName, methodAndArgs: [action, role, admin] });
   }
 
-  if (subcommand === 'check-address' || subcommand === 'can-transact') {
-    const address = rest.shift();
-    if (!address) return fail('check-address requires an address');
-    if (!/^[A-Za-z0-9_.:-]+$/.test(address)) {
-      return fail(`invalid address: ${address}`);
-    }
-    options.config = config;
-    return runCheckAddress(options, address);
-  }
-
-  return fail(`unknown subcommand: ${subcommand}`);
+  return fail(`unknown subcommand: ${subcommand}`, { json });
 }
 
 if (require.main === module) main(process.argv.slice(2));
