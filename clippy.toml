@@ -19,3 +19,69 @@ disallowed-macros = [
     { path = "std::panic", reason = "use Soroban's panic_with_error! or return Err instead" },
     { path = "std::unimplemented", reason = "all contract entry points must be implemented" },
 ]
+
+# ---------------------------------------------------------------------------
+# Pedantic lint subset
+# ---------------------------------------------------------------------------
+#
+# Clippy's full `pedantic` group is too noisy for this workspace (it flags
+# legitimate Soroban idioms such as `#[contractimpl]`-generated entry points and
+# `Env`-by-value parameters). Instead we enable a curated subset of pedantic
+# lints that catch real defects or improve auditability.
+#
+# These are configured via `[lints.clippy]` tables in each crate's `Cargo.toml`
+# (or the workspace root `Cargo.toml`), because `clippy.toml` itself only holds
+# lint *configuration* values, not lint levels. The canonical list below is the
+# source of truth; keep the workspace `[workspace.lints.clippy]` table in sync.
+#
+# Enabled lints and rationale:
+#
+#   missing_docs                 - every public item must be documented so the
+#                                  contract surface is self-describing for
+#                                  auditors.
+#   must_use_candidate           - pure helpers returning values should be
+#                                  `#[must_use]` so callers cannot silently
+#                                  drop a result.
+#   uninlined_format_args        - prefer `format!("{x}")` over
+#                                  `format!("{}", x)`; clearer and cheaper.
+#   redundant_else              - `else` after a diverging `if` branch is dead
+#                                  weight and obscures control flow.
+#   semicolon_if_nothing_returned - makes statement boundaries explicit and
+#                                  avoids accidental tail-expression returns.
+#   explicit_iter_loop           - `for x in &collection` over
+#                                  `for x in collection.iter()`; idiomatic and
+#                                  avoids needless `.iter()` noise.
+#   manual_let_else              - prefer `let Some(x) = ... else { return }`
+#                                  over nested `match`/`if let` for early exits.
+#   needless_pass_by_value       - take `&T` instead of `T` when the value is
+#                                  not consumed; avoids needless clones/moves
+#                                  in contract helpers (entry points that must
+#                                  take ownership are exempted via
+#                                  `#[allow(clippy::needless_pass_by_value)]`).
+#
+# Verification: `cargo clippy --workspace --all-targets -- -D warnings` must
+# pass with zero warnings. Any new `#[allow(...)]` must carry a comment
+# explaining why the lint does not apply.
+#
+# Example workspace configuration (in the root `Cargo.toml`):
+#
+#   [workspace.lints.clippy]
+#   missing_docs = "warn"
+#   must_use_candidate = "warn"
+#   uninlined_format_args = "warn"
+#   redundant_else = "warn"
+#   semicolon_if_nothing_returned = "warn"
+#   explicit_iter_loop = "warn"
+#   manual_let_else = "warn"
+#   needless_pass_by_value = "warn"
+#
+#   [workspace.lints.rust]
+#   missing_docs = "warn"
+#
+# Each crate opts in with:
+#
+#   [lints]
+#   workspace = true
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

@@ -80,6 +80,16 @@ import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic } from "sql.js";
 import type { Storage } from "./storage.js";
 
+/** Escape a single CSV field per RFC 4180; null/undefined become empty. */
+function escapeCsvField(value: unknown): string {
+  if (value == null) return "";
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 export interface RawEvent {
   ledgerSequence: number;
   timestamp: number | null;
@@ -416,6 +426,31 @@ export class SqliteStorage implements Storage {
     this.flush();
   }
 
+  /** Map a raw sql.js result row (in the canonical column order) to a RawEvent. */
+  private mapEventRow(row: unknown[]): RawEvent {
+    return {
+      ledgerSequence: Number(row[1]),
+      timestamp:      row[2] != null ? Number(row[2]) : null,
+      contractId:     String(row[3]),
+      eventType:      String(row[4]),
+      address:        row[5] != null ? String(row[5]) : null,
+      addressTo:      row[6] != null ? String(row[6]) : null,
+      amount:         row[7] != null ? String(row[7]) : null,
+      jurisdiction:   row[8] != null ? String(row[8]) : null,
+      kind:           row[9] != null ? String(row[9]) : null,
+      source:         row[10] != null ? String(row[10]) : null,
+      detail:         row[11] != null ? String(row[11]) : null,
+      rawTopics:      String(row[12]),
+      rawData:        String(row[13]),
+      signerAddress:  row[14] != null ? String(row[14]) : null,
+      newThreshold:   row[15] != null ? Number(row[15]) : null,
+      validCount:     row[16] != null ? Number(row[16]) : null,
+      policyFrom:     row[17] != null ? String(row[17]) : null,
+      policyTo:       row[18] != null ? String(row[18]) : null,
+      policyPassed:   row[19] != null ? Number(row[19]) === 1 : null,
+    };
+  }
+
   /**
    * Query indexed compliance events that reference a given address (as
    * primary subject or secondary address in Blocked events).
@@ -467,27 +502,143 @@ export class SqliteStorage implements Storage {
     const result = this.db.exec(sql, params);
     if (!result.length || !result[0].values.length) return [];
 
-    return result[0].values.map((row): RawEvent => ({
-      ledgerSequence: Number(row[1]),
-      timestamp:      row[2] != null ? Number(row[2]) : null,
-      contractId:     String(row[3]),
-      eventType:      String(row[4]),
-      address:        row[5] != null ? String(row[5]) : null,
-      addressTo:      row[6] != null ? String(row[6]) : null,
-      amount:         row[7] != null ? String(row[7]) : null,
-      jurisdiction:   row[8] != null ? String(row[8]) : null,
-      kind:           row[9] != null ? String(row[9]) : null,
-      source:         row[10] != null ? String(row[10]) : null,
-      detail:         row[11] != null ? String(row[11]) : null,
-      rawTopics:      String(row[12]),
-      rawData:        String(row[13]),
-      signerAddress:  row[14] != null ? String(row[14]) : null,
-      newThreshold:   row[15] != null ? Number(row[15]) : null,
-      validCount:     row[16] != null ? Number(row[16]) : null,
-      policyFrom:     row[17] != null ? String(row[17]) : null,
-      policyTo:       row[18] != null ? String(row[18]) : null,
-      policyPassed:   row[19] != null ? Number(row[19]) === 1 : null,
-    }));
+    return result[0].values.map((row) => this.mapEventRow(row));
+  }
+
+  /**
+   * Query an address's full compliance history across all contracts in a
+   * single query, joining denylist, allowlist, jurisdiction and related
+   * compliance events.
+   *
+   * Matches rows where the address appears as `address`, `address_to`,
+   * `policy_from` or `policy_to`. Results are ordered chronologically
+   * (ledger_sequence ASC, then id ASC).
+   *
+   * @param address   Stellar/Soroban address to filter by (G… or C…).
+   * @param options   Optional filters:
+   *   - contractId   Restrict to a specific contract.
+   *   - eventType    Restrict to a specific event type (e.g. "DenyAdd").
+   *   - limit        Maximum number of rows to return (default 100).
+   *   - offset       Row offset for pagination (default 0).
+   */
+  queryComplianceHistory(
+    address: string,
+    options: {
+      contractId?: string;
+      eventType?: string;
+      limit?: number;
+      offset?: number;
+    } = {}
+  ): RawEvent[] {
+    const { contractId, eventType, limit = 100, offset = 0 } = options;
+    const conditions: string[] = [
+      "(address = ? OR address_to = ? OR policy_from = ? OR policy_to = ?)",
+      `event_type IN (
+        'DenyAdd', 'DenyRemove',
+        'AllowAdd', 'AllowRemove',
+        'JurisdictionSet', 'JurisdictionExpired', 'JurisdictionRemoved',
+        'Blocked', 'ComplianceEvent', 'PolicyResult'
+      )`,
+    ];
+    const params: (string | number)[] = [address, address, address, address];
+
+    if (contractId) {
+      conditions.push("contract_id = ?");
+      params.push(contractId);
+    }
+    if (eventType) {
+      conditions.push("event_type = ?");
+      params.push(eventType);
+    }
+
+    params.push(limit, offset);
+    const sql = `
+      SELECT
+        id, ledger_sequence, timestamp, contract_id, event_type,
+        address, address_to, amount, jurisdiction,
+        kind, source, detail,
+        raw_topics, raw_data,
+        signer_address, new_threshold, valid_count,
+        policy_from, policy_to, policy_passed
+      FROM events
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY ledger_sequence ASC, id ASC
+      LIMIT ? OFFSET ?
+    `;
+
+    const result = this.db.exec(sql, params);
+    if (!result.length || !result[0].values.length) return [];
+
+    return result[0].values.map((row) => this.mapEventRow(row));
+  }
+
+  /**
+   * Export indexed events as a CSV string (RFC-4180 escaping).
+   *
+   * @param options   Optional filters:
+   *   - contractId   Restrict to a specific contract.
+   *   - eventType    Restrict to a specific event type.
+   *   - fromLedger   Inclusive lower bound on ledger_sequence.
+   *   - toLedger     Inclusive upper bound on ledger_sequence.
+   */
+  exportEventsToCsv(
+    options: {
+      contractId?: string;
+      eventType?: string;
+      fromLedger?: number;
+      toLedger?: number;
+    } = {}
+  ): string {
+    const { contractId, eventType, fromLedger, toLedger } = options;
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (contractId) {
+      conditions.push("contract_id = ?");
+      params.push(contractId);
+    }
+    if (eventType) {
+      conditions.push("event_type = ?");
+      params.push(eventType);
+    }
+    if (fromLedger != null) {
+      conditions.push("ledger_sequence >= ?");
+      params.push(fromLedger);
+    }
+    if (toLedger != null) {
+      conditions.push("ledger_sequence <= ?");
+      params.push(toLedger);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sql = `
+      SELECT
+        id, ledger_sequence, timestamp, contract_id, event_type,
+        address, address_to, amount, jurisdiction,
+        kind, source, detail,
+        signer_address, new_threshold, valid_count,
+        policy_from, policy_to, policy_passed,
+        raw_topics, raw_data
+      FROM events
+      ${where}
+      ORDER BY ledger_sequence ASC, id ASC
+    `;
+
+    const header = [
+      "id", "ledger_sequence", "timestamp", "contract_id", "event_type",
+      "address", "address_to", "amount", "jurisdiction", "kind", "source",
+      "detail", "signer_address", "new_threshold", "valid_count",
+      "policy_from", "policy_to", "policy_passed", "raw_topics", "raw_data",
+    ];
+
+    const lines: string[] = [header.join(",")];
+    const result = this.db.exec(sql, params);
+    if (result.length && result[0].values.length) {
+      for (const row of result[0].values) {
+        lines.push(row.map((v) => escapeCsvField(v)).join(","));
+      }
+    }
+    return lines.join("\n") + "\n";
   }
 
   getEventCount(contractId?: string): number {

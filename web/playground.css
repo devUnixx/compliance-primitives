@@ -330,6 +330,11 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1p
 .result-header { align-items: start; }
 .result-header h3 { margin: 5px 0 0; }
 .result-output { flex: 1; min-height: 180px; margin: 24px 0; padding: 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg); color: var(--code-text); white-space: pre-wrap; overflow: auto; }
+.events-panel { margin-top: 24px; }
+.events-panel h3 { margin: 0 0 4px; font-size: 15px; }
+.events-panel .field-help { margin-bottom: 12px; }
+.events-output { min-height: 120px; max-height: 320px; margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg); color: var(--code-text); font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow: auto; }
+.events-empty { min-height: 120px; display: flex; align-items: center; justify-content: center; padding: 16px; border: 1px dashed var(--border); border-radius: 10px; background: var(--bg-raised); color: var(--text-dim); font-size: 13px; text-align: center; }
 .callout { border-left: 3px solid var(--accent); background: var(--accent-bg); color: var(--text-dim); padding: 12px 14px; font-size: 12px; }
 .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 22px; }
 .step { border-top: 2px solid var(--accent); padding-top: 14px; }
@@ -343,4 +348,6 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1p
   .section-heading > p { margin-top: 12px; }
   .steps { grid-template-columns: 1fr; }
   .nav-links { gap: 12px; }
+  .events-output { max-height: 240px; font-size: 12px; }
+  .events-empty { min-height: 96px; }
 }

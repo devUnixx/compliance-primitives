@@ -13,8 +13,25 @@
 //! 4. **Guard placement**: Call `compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?`
 //!    at the top of every state-mutating method.
 //! 5. **Read-only exemption**: Do **not** call `require_not_paused` in read-only query methods.
+//!
+//! # Scoped Pauses
+//!
+//! In addition to the global pause, the crate supports *scoped* pauses so that only a
+//! subset of mutating methods can be frozen at a time. A scope is identified by a
+//! [`PauseScope`] value:
+//!
+//! - `pause_scope(admin, scope)` freezes the given scope (admin-only).
+//! - `unpause_scope(admin, scope)` lifts the freeze for that scope (admin-only).
+//! - `is_paused_scope(scope)` reports whether the scope is currently frozen.
+//! - `require_not_paused_scope_or(&env, scope, Error::ContractPaused)?` guards a
+//!   mutating method against its scope.
+//!
+//! A scoped pause is independent of the global pause: a method guarded by a scope is
+//! blocked when either the global pause is active or its own scope is paused. Read-only
+//! methods remain exempt from both.
 #![no_std]
 
+use compliance_pausable::PauseScope;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, String,
 };
@@ -115,6 +132,30 @@ impl PausableConsumerContract {
         compliance_pausable::is_paused(&env)
     }
 
+    /// Pause a single scope. Admin-only.
+    ///
+    /// Only methods guarded with the matching [`PauseScope`] are blocked; the rest of
+    /// the contract keeps operating normally.
+    pub fn pause_scope(env: Env, admin: Address, scope: PauseScope) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        compliance_pausable::pause_scope(&env, scope);
+        Ok(())
+    }
+
+    /// Unpause a single scope. Admin-only.
+    pub fn unpause_scope(env: Env, admin: Address, scope: PauseScope) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        compliance_pausable::unpause_scope(&env, scope);
+        Ok(())
+    }
+
+    /// Returns `true` if the given scope is currently paused.
+    ///
+    /// Read-only: unaffected by pause status.
+    pub fn is_paused_scope(env: Env, scope: PauseScope) -> bool {
+        compliance_pausable::is_paused_scope(&env, scope)
+    }
+
     // -----------------------------------------------------------------------
     // Step 4: Guard Placement on Mutating Methods
     // -----------------------------------------------------------------------
@@ -145,6 +186,35 @@ impl PausableConsumerContract {
         Self::require_admin(&env, &admin)?;
 
         env.storage().persistent().set(&DataKey::ConfigText, &text);
+        Ok(())
+    }
+
+    /// Mint (add) a value into the stored numeric value. Admin-only.
+    ///
+    /// Guarded by the [`PauseScope::Mint`] scope: blocked while the global pause is
+    /// active or while the `Mint` scope is paused, but unaffected by pauses on other
+    /// scopes.
+    pub fn mint_value(env: Env, admin: Address, amount: u32) -> Result<(), Error> {
+        // Scoped guard check: must be at the very top before state mutations
+        compliance_pausable::require_not_paused_scope_or(
+            &env,
+            PauseScope::Mint,
+            Error::ContractPaused,
+        )?;
+        Self::require_admin(&env, &admin)?;
+
+        let current: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::StoredValue)
+            .unwrap_or(0);
+        let new_value = current.saturating_add(amount);
+        env.storage().instance().set(&DataKey::StoredValue, &new_value);
+        ValueUpdated {
+            updated_by: admin,
+            new_value,
+        }
+        .publish(&env);
         Ok(())
     }
 

@@ -284,6 +284,41 @@ The repository’s `prepublishOnly` hook runs typechecking, lint, build, and tes
 | `START_LEDGER` | `0` | Ledger to start from (0 = auto ~24h ago) |
 | `END_LEDGER` | `0` | Inclusive ledger limit for a bounded backfill; exits after indexing it (0 = poll indefinitely) |
 | `HEALTH_PORT` | _(unset)_ | TCP port for the health/metrics HTTP server (see [Health endpoint](#health-endpoint)); omit to disable |
+| `LOG_FORMAT` | `text` | Log output format: `text` (human-readable, default) or `json` (one JSON object per line; see [Logging](#logging)) |
+
+---
+
+## Logging
+
+By default the indexer writes human-readable plain-text lines to stdout/stderr.
+Set `LOG_FORMAT=json` to emit one structured JSON object per line instead —
+this is intended for shipping logs to aggregators (Loki, Elasticsearch,
+Datadog, CloudWatch, etc.) where plain text is hard to parse.
+
+```sh
+LOG_FORMAT=json npm start
+# or in Docker:
+docker run --rm -e LOG_FORMAT=json … compliance-indexer:latest
+```
+
+### JSON record schema
+
+Every JSON log line is a single object with these fields:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `timestamp` | `string` | ISO-8601 timestamp when the record was emitted |
+| `level` | `string` | Severity: `debug`, `info`, `warn`, or `error` |
+| `message` | `string` | Human-readable log message |
+| _context fields_ | _any_ | Additional structured fields attached to the log call (e.g. `ledger`, `contractId`, `eventType`, `error`), merged at the top level |
+
+Example line:
+
+```json
+{"timestamp":"2026-09-27T06:00:00.000Z","level":"info","message":"poll complete","lastLedger":1234567,"eventsIndexed":12}
+```
+
+Any unrecognised `LOG_FORMAT` value falls back to `text`.
 
 ---
 
@@ -559,6 +594,102 @@ WHERE e.event_type = 'AllowAdd'
 ```
 
 ---
+
+## Cross-contract compliance history (#999)
+
+`ComplianceDb.addressHistory()` returns a single, ledger-ordered timeline for
+one address across **every** indexed contract. It joins the raw `events` log
+with the materialised `denylist`, `allowlist`, and `jurisdictions` tables so
+one call answers "what has ever happened to this address, and what is its
+current state?" without the caller writing the join by hand.
+
+```ts
+import { ComplianceDb } from "compliance-indexer";
+
+const db = await ComplianceDb.open("compliance.db");
+const history = db.addressHistory("G...", {
+  contractId: "C...",   // optional: restrict to one contract
+  eventType: "Blocked", // optional: restrict to one event type
+  limit: 100,           // optional: page size (default 100)
+  offset: 0,            // optional: page offset (default 0)
+});
+```
+
+Each entry carries the event's ledger, timestamp, contract, event type and
+address, plus the current membership/jurisdiction snapshot for that address
+(`on_denylist`, `on_allowlist`, `jurisdiction`) so a single row shows both the
+historical event and the present-day state.
+
+### CLI
+
+The same query is exposed as a subcommand. `query` and `history` are aliases:
+
+```sh
+# Full cross-contract history for one address
+npm start -- query --address G...
+
+# Same thing via the `history` alias
+npm start -- history --address G...
+
+# Restrict to one contract and event type, paged
+npm start -- query --address G... --contract C... --type Blocked --limit 50 --offset 50
+
+# Machine-readable output for scripting
+npm start -- query --address G... --json
+```
+
+| Flag | Description |
+|------|-------------|
+| `--address <addr>` | _(required)_ Address whose history to return |
+| `--contract <id>` | Only include events emitted by this contract |
+| `--type <event_type>` | Only include events of this type (e.g. `DenyAdd`, `Blocked`) |
+| `--limit <n>` | Maximum rows to return (default `100`) |
+| `--offset <n>` | Rows to skip, for paging (default `0`) |
+| `--json` | Emit a JSON array instead of a human-readable table |
+
+---
+
+## CSV export (#1000)
+
+`export --format csv` writes the indexed events to a spreadsheet-friendly CSV
+file for compliance teams. It accepts the same filters as the history query
+plus a ledger range, and writes to stdout when `--out` is omitted.
+
+```sh
+# Export everything to a file
+npm start -- export --format csv --out events.csv
+
+# Export one address's history
+npm start -- export --format csv --address G... --out address.csv
+
+# Export a ledger range for one contract, straight to stdout
+npm start -- export --format csv --contract C... --from-ledger 1000 --to-ledger 2000 > slice.csv
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format <fmt>` | _(required)_ Output format; currently `csv` |
+| `--out <file>` | Destination file (default: stdout) |
+| `--address <addr>` | Only export events involving this address |
+| `--contract <id>` | Only export events emitted by this contract |
+| `--type <event_type>` | Only export events of this type |
+| `--from-ledger <n>` | Inclusive lower bound on `ledger_sequence` |
+| `--to-ledger <n>` | Inclusive upper bound on `ledger_sequence` |
+
+### CSV columns
+
+Columns are emitted in this fixed order, with a header row:
+
+`ledger_sequence`, `timestamp`, `contract_id`, `event_type`, `address`,
+`address_to`, `amount`, `jurisdiction`, `signer_address`, `new_threshold`,
+`valid_count`, `policy_from`, `policy_to`, `policy_passed`, `kind`, `source`,
+`detail`, `source_tx_hash`
+
+Fields are RFC 4180 quoted when they contain a comma, quote, or newline; `NULL`
+values are written as empty cells.
+
+---
+=======
 
 ## How it works
 

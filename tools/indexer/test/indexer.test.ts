@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.js";
 import { ComplianceDb } from "../src/db.js";
 import { Indexer } from "../src/indexer.js";
 import { SorobanRpc } from "../src/rpc.js";
+import { runCli } from "../src/cli.js";
 
 const CONTRACT_ID = `C${"A".repeat(55)}`;
 const ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -145,6 +146,114 @@ test("poll logs a lagging event horizon and ignores a regressed response", async
     console.warn = originalWarn;
     db.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const OTHER_CONTRACT_ID = `C${"B".repeat(55)}`;
+const UNKNOWN_ADDRESS = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBZQ";
+
+function complianceEvent(overrides: {
+  ledgerSequence: number;
+  timestamp: number;
+  contractId?: string;
+  eventType: string;
+  address?: string;
+  jurisdiction?: string | null;
+  rawData?: string;
+}) {
+  return {
+    ledgerSequence: overrides.ledgerSequence,
+    timestamp: overrides.timestamp,
+    contractId: overrides.contractId ?? CONTRACT_ID,
+    eventType: overrides.eventType,
+    address: overrides.address ?? ADDRESS,
+    addressTo: null,
+    amount: null,
+    jurisdiction: overrides.jurisdiction ?? null,
+    signerAddress: null,
+    newThreshold: null,
+    validCount: null,
+    policyFrom: null,
+    policyTo: null,
+    policyPassed: null,
+    rawTopics: "[]",
+    rawData: overrides.rawData ?? "",
+  };
+}
+
+test("CLI history query returns an address's full cross-contract compliance history in order", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "compliance-history-"));
+  const path = join(directory, "indexer.db");
+  const db = await ComplianceDb.open(path);
+  db.applyEvents([
+    complianceEvent({ ledgerSequence: 30, timestamp: 300, contractId: OTHER_CONTRACT_ID, eventType: "JurisdictionUpdate", jurisdiction: "US" }),
+    complianceEvent({ ledgerSequence: 10, timestamp: 100, eventType: "AllowAdd" }),
+    complianceEvent({ ledgerSequence: 20, timestamp: 200, contractId: OTHER_CONTRACT_ID, eventType: "DenyAdd" }),
+    complianceEvent({ ledgerSequence: 40, timestamp: 400, eventType: "AllowRemove", address: UNKNOWN_ADDRESS }),
+  ]);
+  db.close();
+
+  const lines: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => lines.push(args.join(" "));
+  try {
+    await runCli(["history", "--db", path, "--address", ADDRESS]);
+    const output = lines.join("\n");
+    const parsed = JSON.parse(output) as Array<{ ledgerSequence: number; contractId: string; eventType: string }>;
+    assert.deepEqual(parsed.map((entry) => entry.ledgerSequence), [10, 20, 30]);
+    assert.deepEqual(parsed.map((entry) => entry.eventType), ["AllowAdd", "DenyAdd", "JurisdictionUpdate"]);
+    assert.equal(parsed[0].contractId, CONTRACT_ID);
+    assert.equal(parsed[1].contractId, OTHER_CONTRACT_ID);
+    assert.equal(parsed[2].contractId, OTHER_CONTRACT_ID);
+
+    lines.length = 0;
+    await runCli(["history", "--db", path, "--address", UNKNOWN_ADDRESS]);
+    const empty = JSON.parse(lines.join("\n")) as unknown[];
+    assert.deepEqual(empty, []);
+  } finally {
+    console.log = originalLog;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLI export --format csv emits a header row and correctly escaped data rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "compliance-export-"));
+  const path = join(directory, "indexer.db");
+  const db = await ComplianceDb.open(path);
+  db.applyEvents([
+    complianceEvent({ ledgerSequence: 1, timestamp: 1000, eventType: "AllowAdd", rawData: 'note "quoted", with comma' }),
+    complianceEvent({ ledgerSequence: 2, timestamp: 2000, contractId: OTHER_CONTRACT_ID, eventType: "DenyAdd", jurisdiction: "US,CA" }),
+  ]);
+  db.close();
+
+  const lines: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => lines.push(args.join(" "));
+  try {
+    await runCli(["export", "--db", path, "--format", "csv"]);
+    const csv = lines.join("\n");
+    const rows = csv.split("\n");
+    assert.equal(rows[0], "ledger_sequence,timestamp,contract_id,event_type,address,jurisdiction,raw_data");
+    assert.equal(rows.length, 3);
+    assert.ok(rows[1].includes('"note ""quoted"", with comma"'));
+    assert.ok(rows[2].includes('"US,CA"'));
+    assert.ok(rows[1].startsWith("1,1000,"));
+    assert.ok(rows[2].startsWith("2,2000,"));
+  } finally {
+    console.log = originalLog;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLI export rejects an unsupported --format value", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "compliance-export-bad-"));
+  const path = join(directory, "indexer.db");
+  const db = await ComplianceDb.open(path);
+  db.close();
+  try {
+    await assert.rejects(() => runCli(["export", "--db", path, "--format", "xml"]), /unsupported format/i);
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });

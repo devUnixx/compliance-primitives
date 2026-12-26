@@ -1,0 +1,7 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "cargo": {
+    "groupName": "soroban-sdk",
+    "patterns": ["soroban-sdk*"]
+  }
+}

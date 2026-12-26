@@ -966,6 +966,107 @@ fn test_propose_upgrade_accepts_minimum_delay() {
     );
 }
 
+#[test]
+fn test_propose_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_execute_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+    let start = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(start + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_execute_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_propose_admin_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_propose_admin(&impostor, &proposed_admin),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_admin_proposal_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed_admin);
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_accept_admin_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed_admin);
+
+    assert_eq!(
+        client.try_accept_admin(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_reinitialize_after_initialize_fails() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let other_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_initialize(&other_admin),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+}
+
 
 // ---------------------------------------------------------------------------
 // Pending signer approvals (#577) and instance TTL (#582)
@@ -1254,4 +1355,150 @@ fn entries_record_source_list() {
     assert_eq!(client.get_entry(&tagged), None);
     client.add_to_denylist(&admin, &tagged);
     assert_eq!(client.get_entry(&tagged).unwrap().source, None);
+}
+
+#[test]
+fn list_by_source_empty_for_unknown_source() {
+    let env = Env::default();
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+    let unknown = Symbol::new(&env, "UNKNOWN");
+
+    client.add_to_denylist_with_source(&admin, &Address::generate(&env), &ofac);
+
+    let page = client.list_by_source(&unknown, &None, &10);
+    assert_eq!(page.entries.len(), 0);
+    assert_eq!(page.next_cursor, None);
+}
+
+#[test]
+fn list_by_source_single_page() {
+    let env = Env::default();
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+    let eu = Symbol::new(&env, "EU");
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    client.add_to_denylist_with_source(&admin, &a, &ofac);
+    client.add_to_denylist_with_source(&admin, &b, &ofac);
+    client.add_to_denylist_with_source(&admin, &c, &eu);
+
+    let page = client.list_by_source(&ofac, &None, &10);
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.next_cursor, None);
+    assert!(page.entries.iter().any(|e| e.address == a));
+    assert!(page.entries.iter().any(|e| e.address == b));
+    assert!(!page.entries.iter().any(|e| e.address == c));
+}
+
+#[test]
+fn list_by_source_paginates_with_cursor() {
+    let env = Env::default();
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+
+    let mut expected = Vec::new(&env);
+    for _ in 0..5 {
+        let addr = Address::generate(&env);
+        client.add_to_denylist_with_source(&admin, &addr, &ofac);
+        expected.push_back(addr);
+    }
+
+    let mut seen = Vec::new(&env);
+    let mut cursor = None;
+    let mut pages = 0u32;
+    loop {
+        let page = client.list_by_source(&ofac, &cursor, &2);
+        assert!(page.entries.len() <= 2);
+        for entry in page.entries.iter() {
+            seen.push_back(entry.address.clone());
+        }
+        pages += 1;
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+        assert!(pages <= 10, "pagination did not terminate");
+    }
+
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 5);
+    for addr in expected.iter() {
+        assert!(seen.iter().any(|s| s == addr));
+    }
+}
+
+#[test]
+fn list_by_source_clamps_limit_and_handles_zero_limit() {
+    let env = Env::default();
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+
+    for _ in 0..3 {
+        client.add_to_denylist_with_source(&admin, &Address::generate(&env), &ofac);
+    }
+
+    // A zero limit must not panic and must not return entries.
+    let zero_page = client.list_by_source(&ofac, &None, &0);
+    assert_eq!(zero_page.entries.len(), 0);
+
+    // An oversized limit is clamped to the maximum page size.
+    let big_page = client.list_by_source(&ofac, &None, &u32::MAX);
+    assert!(big_page.entries.len() <= MAX_PAGE_SIZE);
+    assert_eq!(big_page.entries.len(), 3);
+    assert_eq!(big_page.next_cursor, None);
+}
+
+#[test]
+fn list_by_source_excludes_removed_entries() {
+    let env = Env::default();
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+
+    let kept = Address::generate(&env);
+    let removed = Address::generate(&env);
+    client.add_to_denylist_with_source(&admin, &kept, &ofac);
+    client.add_to_denylist_with_source(&admin, &removed, &ofac);
+
+    client.remove_from_denylist(&admin, &removed);
+
+    let page = client.list_by_source(&ofac, &None, &10);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries.get_unchecked(0).address, kept);
+    assert!(!page.entries.iter().any(|e| e.address == removed));
+}
+
+mod check_pair_composition {
+    use super::setup;
+    use proptest::prelude::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Env};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn check_pair_equals_check_from_and_check_to(
+            from_denied in any::<bool>(),
+            to_denied in any::<bool>(),
+        ) {
+            let env = Env::default();
+            let (admin, _, client) = setup(&env);
+            let from = Address::generate(&env);
+            let to = Address::generate(&env);
+
+            if from_denied {
+                client.add_to_denylist(&admin, &from);
+            }
+            if to_denied {
+                client.add_to_denylist(&admin, &to);
+            }
+
+            let expected = client.check(&from) && client.check(&to);
+            let actual = client.try_check_pair(&from, &to).is_ok();
+            prop_assert_eq!(actual, expected);
+        }
+    }
 }

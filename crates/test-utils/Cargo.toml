@@ -1,0 +1,14 @@
+[package]
+name = "compliance-test-utils"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }

@@ -27,6 +27,8 @@ export interface Config {
   startLedger: number;
   /** Stop after indexing this ledger; 0 keeps polling indefinitely. */
   endLedger: number;
+  /** Output format for indexer logs: plain text (default) or structured JSON. */
+  logFormat: "text" | "json";
 }
 
 export type StorageBackend = "sqlite" | "postgres";
@@ -128,5 +130,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     pollIntervalMs: positiveInteger("POLL_INTERVAL_MS", env.POLL_INTERVAL_MS, 5000),
     startLedger,
     endLedger,
+    logFormat: logFormat(env.LOG_FORMAT),
   };
 }

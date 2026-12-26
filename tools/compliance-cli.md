@@ -28,6 +28,7 @@ node tools/compliance-cli freeze freeze GUSER --contract allowlist
 node tools/compliance-cli freeze unfreeze GUSER --contract allowlist
 node tools/compliance-cli pause pause --contract denylist
 node tools/compliance-cli pause unpause --contract jurisdiction
+node tools/compliance-cli check-address GUSER
 ```
 
 Use `--config <file>` to select another environment or JSON config file.

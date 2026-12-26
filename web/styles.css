@@ -80,6 +80,35 @@ code, pre {
   padding: 0 24px;
 }
 
+/* Skip-to-content link (#1016): visually hidden until keyboard focus, then
+   pinned to the top-left of the viewport above all other chrome. */
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 1000;
+  padding: 10px 16px;
+  background: var(--accent-solid);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 0 0 8px 0;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  position: fixed;
+  left: 0;
+  top: 0;
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.skip-link:hover {
+  text-decoration: underline;
+}
+
 /* Nav */
 nav {
   border-bottom: 1px solid var(--border);
@@ -730,6 +759,7 @@ img, svg, video, iframe {
 
   nav,
   footer,
+  .skip-link,
   .cta-row,
   .theme-toggle,
   .menu-toggle,

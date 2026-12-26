@@ -14,6 +14,7 @@ denylist-gate = { path = "../contracts/denylist-gate" }
 jurisdiction-flag = { path = "../contracts/jurisdiction-flag" }
 circuit-breaker = { path = "../contracts/circuit-breaker" }
 policy-engine = { path = "../contracts/policy-engine" }
+allowlist-token = { path = "../contracts/allowlist-token" }
 
 # Standalone workspace: cargo-fuzz needs nightly and must not join the
 # root workspace's resolver or lockfile.
@@ -51,6 +52,13 @@ bench = false
 [[bin]]
 name = "policy_engine_named_policy_sequences"
 path = "fuzz_targets/policy_engine_named_policy_sequences.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "allowlist_token_transfer_with_proof"
+path = "fuzz_targets/allowlist_token_transfer_with_proof.rs"
 test = false
 doc = false
 bench = false

@@ -39,6 +39,14 @@
  *   ComplianceEvent topics: [Symbol("compliance_event"), Symbol(kind), Address(subject)]
  *                   data  : Map { source: Address, detail: String }
  *
+ * For the audit-log contract's writer management events:
+ *
+ *   WriterAdded   topics: [Symbol("writer_added"), Address(writer)]   data: { by: Address }
+ *   WriterRemoved topics: [Symbol("writer_removed"), Address(writer)] data: { by: Address }
+ *
+ *   The writer address is stored in `address`; the admin that performed the
+ *   change is stored in `source` when present.
+ *
  * We parse XDR manually using DataView — no external XDR lib — because the
  * values we need are simple enough and we want zero extra dependencies.
  * If you need full XDR fidelity, swap in @stellar/stellar-base.
@@ -320,6 +328,9 @@ const KNOWN_EVENTS = new Set([
   "SignerRm",
   "ThreshSet",
   "AuthOk",
+  // audit-log writer management events
+  "WriterAdded",
+  "WriterRemoved",
 ]);
 
 const CONTRACT_EVENT_NAMES: Record<string, string> = {
@@ -338,6 +349,8 @@ const CONTRACT_EVENT_NAMES: Record<string, string> = {
   denylist_gate_set: "DenylistGateSet",
   jurisdiction_flag_set: "JurisdictionFlagSet",
   circuit_breaker_set: "CircuitBreakerSet",
+  writer_added: "WriterAdded",
+  writer_removed: "WriterRemoved",
 };
 
 function mapField(data: ScVal, name: string): ScVal | undefined {
@@ -513,6 +526,28 @@ export function decodeEvent(
       const addressVal = topics[1];
       if (addressVal?.type !== "Address") return null;
       return { ...base, eventType, address: addressVal.value };
+    }
+
+    // ── audit-log writer management events ────────────────────────────────────
+    //
+    //   WriterAdded   topics: [Symbol("writer_added"), Address(writer)]
+    //                 data:   Map { by: Address }
+    //   WriterRemoved topics: [Symbol("writer_removed"), Address(writer)]
+    //                 data:   Map { by: Address }
+    //
+    // The writer address goes in `address`; the admin that performed the
+    // change goes in `source` when present.
+    if (eventType === "WriterAdded" || eventType === "WriterRemoved") {
+      const writerVal = topics[1];
+      if (writerVal?.type !== "Address") return null;
+      const byVal = mapField(dataVal, "by");
+      const source = byVal?.type === "Address" ? byVal.value : null;
+      return {
+        ...base,
+        eventType,
+        address: writerVal.value,
+        source,
+      };
     }
 
     // ── multisig-admin signer/threshold events ────────────────────────────────

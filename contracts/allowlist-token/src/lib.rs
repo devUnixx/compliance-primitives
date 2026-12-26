@@ -48,34 +48,31 @@
 //! offline or in cold storage and a relayer pays the fees; use the direct
 //! path (`admin.require_auth()`) whenever the admin can sign the transaction
 //! itself.
-//! `allowlist-token` is a Soroban contract that wraps an existing
-//! SEP-41 token and only permits `transfer` calls between two addresses that
-//! are both present on an on-chain allowlist.
-//!
-//! **Purpose**: give issuers of permissioned tokens (e.g. RWA or regulated
-//! stablecoins) a drop-in gate that blocks transfers to or from addresses
-//! that haven't cleared KYC/onboarding, without modifying the underlying
-//! token contract's own logic.
-//!
-//! **Composition**: deploy this contract in front of an issuer's real token
-//! and point clients at it instead of the underlying token — cleared
-//! transfers are forwarded on via a cross-contract call.
-//!
-//! **Roles**: there is a single privileged role, `admin`. Both
-//! `add_to_allowlist` and `remove_from_allowlist` are admin-only, and this
-//! contract has no compliance-officer role (that role exists only on
-//! `denylist-gate` and `jurisdiction-flag`). If an "officers may revoke but not
-//! grant" split is ever wanted here, it must be added deliberately, with
-//! `add_to_allowlist` staying admin-only.
 #![no_std]
 
 #[cfg(test)]
 #[macro_use]
 extern crate std;
 
+mod admin;
+mod allowlist;
+mod limits;
+mod merkle;
+
+pub use admin::{
+    AdminProposed, AdminTransferred, ComplianceOfficerRevoked, ComplianceOfficerSet,
+    DelegatedAdminKeySet, Metadata, Paused, Unpaused, UpgradeCancelled, UpgradeCommitted,
+    UpgradeProposed, UpgradeState, MIN_UPGRADE_DELAY_LEDGERS,
+};
+pub use allowlist::{
+    AllowAdd, AllowRemove, AllowlistEntry, AllowlistEntryInfo, AllowlistProvenance, MAX_BATCH_SIZE,
+};
+pub use limits::{MaxBalanceSet, MAX_MERKLE_PROOF_LEN};
+pub use merkle::AllowlistRootSet;
+
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, token,
-    Address, Bytes, BytesN, Env, String, Vec,
+    contract, contracterror, contractimpl, contractmeta, contracttype, Address, BytesN, Env, String,
+    Vec,
 };
 
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -83,10 +80,10 @@ contractmeta!(key = "source", val = env!("CARGO_PKG_REPOSITORY"));
 
 /// Extend a persistent allowlist entry when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger on mainnet).
-pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 
 /// Target remaining TTL after extension (~90 days at ~5s/ledger).
-pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 /// Maximum number of addresses accepted by a batch allowlist operation.
 pub const MAX_BATCH_SIZE: u32 = 45;
@@ -98,13 +95,13 @@ pub const MAX_MERKLE_PROOF_LEN: u32 = 32;
 /// Instance-storage TTL policy: whenever the remaining instance TTL drops
 /// below [`INSTANCE_TTL_THRESHOLD`], it is bumped back up to
 /// [`INSTANCE_TTL_EXTEND_TO`]. Matches `compliance-aggregator`.
-pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 /// Target instance TTL after an extension.
-pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 #[contracttype]
 #[derive(Clone)]
-enum DataKey {
+pub(crate) enum DataKey {
     /// The admin address, set once in `initialize`. Instance storage.
     Admin,
     /// Optional compliance officer, who may revoke allowlist entries. Instance storage.
@@ -127,6 +124,11 @@ enum DataKey {
     AllowlistCount,
     /// Merkle root of the proof-based allowlist. Instance storage.
     AllowlistRoot,
+    /// Number of addresses currently frozen. Instance storage.
+    FrozenCount,
+    /// Frozen address at a given index in the frozen-address index, used by
+    /// `list_frozen` for stable pagination. Persistent storage.
+    FrozenIndex(u32),
     /// Global maximum balance any single address may hold. Instance storage.
     GlobalMaxBalance,
     /// Per-address maximum balance. Persistent storage.
@@ -139,6 +141,9 @@ enum DataKey {
     /// key, not inside `AllowlistEntry`, so existing entries keep their stored
     /// shape. Persistent storage.
     AllowedProvenance(Address),
+    /// Append-only index of allowlisted addresses, in insertion order, used by
+    /// paginated views such as `get_expiring_entries`. Persistent storage.
+    AllowlistIndex,
 }
 
 #[contracttype]
@@ -165,6 +170,25 @@ pub struct AllowlistEntryInfo {
     pub expiration_ledger: Option<u32>,
     pub added_by: Option<Address>,
     pub added_at_ledger: Option<u32>,
+}
+
+/// One entry returned by [`AllowlistToken::get_expiring_entries`]: the
+/// allowlisted address and the ledger at which its entry expires.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiringAllowlistEntry {
+    pub address: Address,
+    pub expiration_ledger: u32,
+}
+
+/// A page of entries returned by [`AllowlistToken::get_expiring_entries`].
+/// `next_cursor` is `Some(index)` when more entries remain to be scanned and
+/// `None` when the scan has reached the end.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiringEntriesPage {
+    pub entries: Vec<ExpiringAllowlistEntry>,
+    pub next_cursor: Option<u32>,
 }
 
 #[contractevent]
@@ -364,9 +388,6 @@ pub struct CheckResult {
     pub code: u32,
 }
 
-/// Minimum upgrade review window, approximately one day at five seconds per ledger.
-pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
-
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -400,6 +421,11 @@ pub enum Error {
     /// `propose_upgrade` was called with a delay below
     /// [`MIN_UPGRADE_DELAY_LEDGERS`].
     UpgradeDelayTooShort = 18,
+    /// `renew_allowlist_entry` was called with a `new_until` that is not in
+    /// the future, or for an address that has no allowlist entry.
+    InvalidExpiry = 19,
+    /// `set_max_holders` was called with a cap below the current holder count.
+    MaxHoldersBelowCurrentCount = 20,
 }
 
 #[contract]
@@ -422,7 +448,7 @@ impl AllowlistToken {
     }
 
     /// Returns metadata about this contract instance.
-    pub fn metadata(env: Env) -> Result<Metadata, Error> {
+    pub fn get_metadata(env: Env) -> Result<Metadata, Error> {
         let admin: Address = env
             .storage()
             .instance()
@@ -435,6 +461,7 @@ impl AllowlistToken {
     }
 
     /// Return the configured admin address.
+    #[must_use = "admin lookup result must be checked"]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -511,6 +538,46 @@ impl AllowlistToken {
         }
         Self::write_allowlist_entry(&env, &address, expiration_ledger, &admin);
         AllowAdd { address, by: admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Extend the expiration of an existing allowlist entry for `address` to
+    /// `new_until` (inclusive). Admin-only.
+    ///
+    /// Unlike `add_to_allowlist`, this requires that `address` already has an
+    /// allowlist entry and leaves its provenance untouched. Returns
+    /// `Err(InvalidExpiry)` if `address` has no entry or if `new_until` is not
+    /// after the current ledger sequence. Emits `AllowRenew`.
+    ///
+    /// Returns `Err(ContractPaused)` if the contract is currently paused.
+    pub fn renew_allowlist_entry(
+        env: Env,
+        admin: Address,
+        address: Address,
+        new_until: u32,
+    ) -> Result<(), Error> {
+        Self::reject_if_paused(&env)?;
+        Self::require_admin(&env, &admin)?;
+        let key = DataKey::Allowed(address.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::InvalidExpiry);
+        }
+        if new_until <= env.ledger().sequence() {
+            return Err(Error::InvalidExpiry);
+        }
+        env.storage().persistent().set(
+            &key,
+            &AllowlistEntry {
+                expiration_ledger: Some(new_until),
+            },
+        );
+        Self::extend_allowed_ttl(&env, &key);
+        AllowRenew {
+            address,
+            by: admin,
+            new_until,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -669,17 +736,28 @@ impl AllowlistToken {
     /// restore them with `unfreeze` without re-onboarding. Freezing an
     /// already-frozen address is a no-op that still emits `AddressFrozen`.
     ///
+    /// Frozen addresses are tracked in an append-only index so they can be
+    /// enumerated with [`list_frozen`].
+    ///
     /// Returns `Err(ContractPaused)` if the contract is currently paused.
     pub fn freeze(env: Env, caller: Address, address: Address) -> Result<(), Error> {
         Self::reject_if_paused(&env)?;
         Self::require_compliance_authority(&env, &caller)?;
         let key = DataKey::Frozen(address.clone());
+        let already_frozen = env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&key)
+            .unwrap_or(false);
         env.storage().persistent().set(&key, &true);
         env.storage().persistent().extend_ttl(
             &key,
             ALLOWED_TTL_THRESHOLD,
             ALLOWED_TTL_EXTEND_TO,
         );
+        if !already_frozen {
+            Self::frozen_index_push(&env, &address);
+        }
         AddressFrozen { caller, address }.publish(&env);
         Ok(())
     }
@@ -689,13 +767,24 @@ impl AllowlistToken {
     /// The address's allowlist status is untouched. Unfreezing an address
     /// that is not frozen is a no-op that still emits `AddressUnfrozen`.
     ///
+    /// The address is removed from the frozen-address index by swapping the
+    /// last indexed entry into its slot, so the index stays dense and
+    /// `list_frozen` remains O(limit).
+    ///
     /// Returns `Err(ContractPaused)` if the contract is currently paused.
     pub fn unfreeze(env: Env, caller: Address, address: Address) -> Result<(), Error> {
         Self::reject_if_paused(&env)?;
         Self::require_compliance_authority(&env, &caller)?;
-        env.storage()
+        let key = DataKey::Frozen(address.clone());
+        let was_frozen = env
+            .storage()
             .persistent()
-            .remove(&DataKey::Frozen(address.clone()));
+            .get::<DataKey, bool>(&key)
+            .unwrap_or(false);
+        env.storage().persistent().remove(&key);
+        if was_frozen {
+            Self::frozen_index_remove(&env, &address);
+        }
         AddressUnfrozen { caller, address }.publish(&env);
         Ok(())
     }
@@ -705,6 +794,38 @@ impl AllowlistToken {
     /// Not affected by pause state — reads always succeed.
     pub fn is_frozen(env: Env, address: Address) -> bool {
         Self::is_frozen_internal(&env, &address)
+    }
+
+    /// Enumerate frozen addresses, paginated.
+    ///
+    /// Returns up to `limit` frozen addresses starting at index `start` in the
+    /// frozen-address index. `start` is 0-based; `limit == 0` returns an empty
+    /// `Vec`, and `start` at or past the number of frozen addresses returns an
+    /// empty `Vec`. `limit` is clamped to the number of remaining entries.
+    ///
+    /// The index is dense but its order is not stable across `unfreeze` calls
+    /// (removal swaps the last entry into the freed slot), so callers that
+    /// need a complete snapshot should page through from `start = 0` without
+    /// interleaving mutations, or re-read from the start after a change.
+    ///
+    /// Not affected by pause state — reads always succeed.
+    pub fn list_frozen(env: Env, start: u32, limit: u32) -> Vec<Address> {
+        let mut result = Vec::new(&env);
+        let count = Self::read_frozen_count(&env);
+        if start >= count || limit == 0 {
+            return result;
+        }
+        let end = start.saturating_add(limit).min(count);
+        for index in start..end {
+            if let Some(address) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Address>(&DataKey::FrozenIndex(index))
+            {
+                result.push_back(address);
+            }
+        }
+        result
     }
 
     /// Claw back `amount` of the underlying token from `from`. Admin-only.
@@ -758,7 +879,7 @@ impl AllowlistToken {
     /// Balances that change through any other path (for example direct transfers
     /// on the underlying token, or pre-existing balances from before deployment)
     /// are not reflected.
-    pub fn holder_count(env: Env) -> u32 {
+    pub fn get_holder_count(env: Env) -> u32 {
         Self::read_holder_count(&env)
     }
 
@@ -772,14 +893,28 @@ impl AllowlistToken {
     /// Once set, a `transfer` that would move tokens to an address without a
     /// balance is rejected with `MaxHoldersReached` if it would push
     /// `holder_count` above `max`. Transfers between existing holders are never
-    /// blocked by the cap. Lowering the cap below the current count does not
-    /// remove holders; it only blocks new ones until the count falls.
+    /// blocked by the cap. A cap below the current holder count is rejected
+    /// with `MaxHoldersBelowCurrentCount`.
+    ///
+    /// Emits `MaxHoldersSet { admin, old_max, new_max }`.
     pub fn set_max_holders(env: Env, admin: Address, max: Option<u32>) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
+        if let Some(cap) = max {
+            if cap < Self::read_holder_count(&env) {
+                return Err(Error::MaxHoldersBelowCurrentCount);
+            }
+        }
+        let old_max = Self::read_max_holders(&env);
         match max {
             Some(max) => env.storage().instance().set(&DataKey::MaxHolders, &max),
             None => env.storage().instance().remove(&DataKey::MaxHolders),
         }
+        MaxHoldersSet {
+            admin,
+            old_max,
+            new_max: max,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -944,7 +1079,7 @@ impl AllowlistToken {
         let state = UpgradeState {
             new_wasm: new_wasm.clone(),
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         UpgradeProposed {
@@ -1000,7 +1135,7 @@ impl AllowlistToken {
     }
 
     /// Current on-chain schema version (see [`SCHEMA_VERSION`]).
-    pub fn schema_version(_env: Env) -> u32 {
+    pub fn get_schema_version(_env: Env) -> u32 {
         SCHEMA_VERSION
     }
 
@@ -1026,6 +1161,7 @@ impl AllowlistToken {
     ///
     /// Not affected by pause state — reads always succeed. Like `is_allowed`,
     /// it does not extend entry TTLs.
+    #[must_use = "batch allowlist check result must be checked"]
     pub fn is_allowed_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -1067,12 +1203,82 @@ impl AllowlistToken {
     /// listed leave it unchanged. Like `get_allowlist_entry`, it counts stored
     /// entries whether or not they have expired; use `is_allowed` for the
     /// effective status of one address.
-    pub fn allowlist_count(env: Env) -> u32 {
+    pub fn get_allowlist_count(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&DataKey::AllowlistCount)
             .unwrap_or(0)
     }
+
+    /// Paginated view of allowlist entries whose `expiration_ledger` falls
+    /// within the inclusive expiry window `[window_start, window_end]`.
+    ///
+    /// Intended for operators who need to know which investors' entries expire
+    /// soon so they can be renewed. Entries with no expiration
+    /// (`expiration_ledger == None`) are never returned, and entries that have
+    /// already expired are only returned if they fall inside the requested
+    /// window.
+    ///
+    /// Read-only and permissionless: no auth is required and no storage is
+    /// written. `cursor` is the zero-based index into the stored allowlist
+    /// entries at which to resume (pass `0` for the first page). At most
+    /// `limit` matching entries are returned; `next_cursor` is `Some(index)`
+    /// when more entries remain to be scanned, and `None` once the scan has
+    /// reached the end. Callers should pass the returned `next_cursor` back as
+    /// `cursor` to fetch the next page.
+    ///
+    /// Returns `Err(InvalidInput)` if `window_start > window_end` or if `limit`
+    /// is zero.
+    pub fn get_expiring_entries(
+        env: Env,
+        window_start: u32,
+        window_end: u32,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<ExpiringEntriesPage, Error> {
+        if window_start > window_end || limit == 0 {
+            return Err(Error::InvalidInput);
+        }
+        Self::extend_instance_ttl(&env);
+
+        let mut entries = Vec::new(&env);
+        let mut index: u32 = 0;
+        let mut next_cursor: Option<u32> = None;
+
+        for address in Self::stored_allowlist_addresses(&env).iter() {
+            if index < cursor {
+                index += 1;
+                continue;
+            }
+            let entry: Option<AllowlistEntry> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Allowed(address.clone()));
+            if let Some(AllowlistEntry {
+                expiration_ledger: Some(exp),
+            }) = entry
+            {
+                if exp >= window_start && exp <= window_end {
+                    if entries.len() >= limit {
+                        // More matches remain beyond this page.
+                        next_cursor = Some(index);
+                        break;
+                    }
+                    entries.push_back(ExpiringAllowlistEntry {
+                        address,
+                        expiration_ledger: exp,
+                    });
+                }
+            }
+            index += 1;
+        }
+
+        Ok(ExpiringEntriesPage {
+            entries,
+            next_cursor,
+        })
+    }
+=======
 
     /// Set or clear the global maximum balance any single address may hold.
     /// Admin-only. `None` removes the limit. Negative limits are rejected
@@ -1175,6 +1381,47 @@ impl AllowlistToken {
     /// [`MAX_MERKLE_PROOF_LEN`] entries, or when the proof does not rebuild
     /// the root. Not affected by pause state, and does not check freeze
     /// status (see `is_frozen`).
+    ///
+    /// # Leaf and node encoding
+    ///
+    /// Off-chain tooling must build trees with exactly this encoding so that
+    /// proofs verify on-chain:
+    ///
+    /// - **Leaf**: `sha256(0x00 || strkey)`, where `strkey` is the ASCII
+    ///   encoding of `address.to_string()` (the Stellar strkey, e.g.
+    ///   `G...` for an account or `C...` for a contract). The `0x00` prefix
+    ///   domain-separates leaves from internal nodes.
+    /// - **Internal node**: `sha256(0x01 || min(a, b) || max(a, b))`, where
+    ///   `a` and `b` are the two 32-byte child hashes compared as byte arrays
+    ///   (lexicographically). Sorting the pair makes proofs independent of
+    ///   left/right position, so a proof is just the list of sibling hashes
+    ///   from the leaf up to the root.
+    /// - **Odd nodes**: a level with an odd number of nodes promotes the
+    ///   unpaired node unchanged to the next level (it is not hashed with
+    ///   itself).
+    /// - **Root**: the single hash left at the top of the tree; publish it
+    ///   with [`set_allowlist_root`]. A single-leaf tree's root is that
+    ///   leaf's hash.
+    ///
+    /// # Worked example
+    ///
+    /// For two addresses `alice` and `bob`:
+    ///
+    /// ```text
+    /// leaf_a = sha256(0x00 || strkey(alice))
+    /// leaf_b = sha256(0x00 || strkey(bob))
+    /// root   = sha256(0x01 || min(leaf_a, leaf_b) || max(leaf_a, leaf_b))
+    /// ```
+    ///
+    /// `alice`'s proof is `[leaf_b]` and `bob`'s proof is `[leaf_a]`; both
+    /// rebuild `root`. For three addresses `alice`, `bob`, `carol`:
+    ///
+    /// ```text
+    /// n0 = sha256(0x01 || min(leaf_a, leaf_b) || max(leaf_a, leaf_b))
+    /// root = sha256(0x01 || min(n0, leaf_c) || max(n0, leaf_c))
+    /// ```
+    ///
+    /// `carol`'s proof is `[n0]`; `alice`'s proof is `[leaf_b, leaf_c]`.
     pub fn is_allowed_with_proof(env: Env, address: Address, proof: Vec<BytesN<32>>) -> bool {
         Self::verify_allowlist_proof(&env, &address, &proof)
     }
@@ -1186,6 +1433,7 @@ impl AllowlistToken {
     /// `Err(AddressFrozen)` if either party is frozen. Returns `Ok(false)`
     /// without forwarding if either proof fails, emitting `Blocked`. Otherwise
     /// forwards the transfer to the underlying token and returns `Ok(true)`.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer_with_proof(
         env: Env,
         from: Address,
@@ -1225,7 +1473,7 @@ impl AllowlistToken {
     /// contract. Callers should read this once and refuse to call
     /// `is_compliant` if it does not match the version they were built
     /// against (see [`COMPLIANCE_CHECK_INTERFACE_VERSION`]).
-    pub fn interface_version(_env: Env) -> u32 {
+    pub fn get_interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
 
@@ -1292,7 +1540,7 @@ impl AllowlistToken {
     /// - `propose_admin` / `accept_admin` / `transfer_admin` — to rotate a
     ///   compromised key.
     /// - `set_compliance_officer` / `revoke_compliance_officer`.
-    /// - Read-only functions (`is_allowed`, `is_paused`, `metadata`, …).
+    /// - Read-only functions (`is_allowed`, `is_paused`, `get_metadata`, …).
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -1330,6 +1578,7 @@ impl AllowlistToken {
     /// allowlisted, emitting a `Blocked` event for auditability. Checking an
     /// existing allowlist entry extends its TTL when it falls below the
     /// configured threshold.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<bool, Error> {
         Self::extend_instance_ttl(&env);
         if amount < 0 {
@@ -1368,7 +1617,9 @@ impl AllowlistToken {
         let (leaves, joins) =
             Self::holder_transition(&from, &to, amount, from_before, to_before);
         let count = Self::read_holder_count(&env);
-        let new_count = count.saturating_sub(leaves as u32).saturating_add(joins as u32);
+        let new_count = count
+            .saturating_sub(u32::from(leaves))
+            .saturating_add(u32::from(joins));
         if joins {
             if let Some(max) = Self::read_max_holders(&env) {
                 if new_count > max {
@@ -1400,7 +1651,7 @@ impl AllowlistToken {
     }
 
     fn require_configured_admin(env: &Env, admin: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         let stored_admin: Address = env
             .storage()
             .instance()
@@ -1430,6 +1681,8 @@ impl AllowlistToken {
         Err(Error::NotAuthorized)
     }
 
+    /// Returns whether `address` is currently frozen (internal helper).
+
     /// Stores `entry` for `address` and extends its TTL. `AllowlistCount` is
     /// incremented only when the address had no stored entry before, so
     /// updating an existing entry leaves the count unchanged.
@@ -1442,6 +1695,7 @@ impl AllowlistToken {
             .extend_ttl(&key, ALLOWED_TTL_THRESHOLD, ALLOWED_TTL_EXTEND_TO);
         if is_new {
             Self::adjust_allowlist_count(env, 1);
+            Self::index_allowlist_address(env, address);
         }
     }
 
@@ -1452,7 +1706,58 @@ impl AllowlistToken {
         if env.storage().persistent().has(&key) {
             env.storage().persistent().remove(&key);
             Self::adjust_allowlist_count(env, -1);
+            Self::unindex_allowlist_address(env, address);
         }
+    }
+
+    /// Appends `address` to the allowlist index if it is not already present.
+    fn index_allowlist_address(env: &Env, address: &Address) {
+        let mut index: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AllowlistIndex)
+            .unwrap_or_else(|| Vec::new(env));
+        if !index.iter().any(|a| a == *address) {
+            index.push_back(address.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::AllowlistIndex, &index);
+            env.storage().persistent().extend_ttl(
+                &DataKey::AllowlistIndex,
+                ALLOWED_TTL_THRESHOLD,
+                ALLOWED_TTL_EXTEND_TO,
+            );
+        }
+    }
+
+    /// Removes `address` from the allowlist index, if present.
+    fn unindex_allowlist_address(env: &Env, address: &Address) {
+        let index: Vec<Address> = match env.storage().persistent().get(&DataKey::AllowlistIndex) {
+            Some(index) => index,
+            None => return,
+        };
+        let mut updated = Vec::new(env);
+        for existing in index.iter() {
+            if existing != *address {
+                updated.push_back(existing);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::AllowlistIndex, &updated);
+        env.storage().persistent().extend_ttl(
+            &DataKey::AllowlistIndex,
+            ALLOWED_TTL_THRESHOLD,
+            ALLOWED_TTL_EXTEND_TO,
+        );
+    }
+
+    /// Returns the stored allowlist index, or an empty vector if none exists.
+    fn stored_allowlist_addresses(env: &Env) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowlistIndex)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     fn adjust_allowlist_count(env: &Env, delta: i64) {
@@ -1461,7 +1766,7 @@ impl AllowlistToken {
             .instance()
             .get(&DataKey::AllowlistCount)
             .unwrap_or(0);
-        let updated = (i64::from(current) + delta).max(0) as u32;
+        let updated = u32::try_from((i64::from(current) + delta).max(0)).unwrap_or(u32::MAX);
         env.storage()
             .instance()
             .set(&DataKey::AllowlistCount, &updated);
@@ -1519,7 +1824,8 @@ impl AllowlistToken {
     }
 
     /// Leaf hash: `sha256(0x00 || address_strkey)`. The `0x00` prefix keeps
-    /// leaves and internal nodes in separate domains.
+    /// leaves and internal nodes in separate domains. `address_strkey` is the
+    /// ASCII encoding of `address.to_string()`.
     fn merkle_leaf_hash(env: &Env, address: &Address) -> BytesN<32> {
         let mut preimage = Bytes::from_slice(env, &[0x00]);
         preimage.append(&address.to_string().to_bytes());
@@ -1527,7 +1833,9 @@ impl AllowlistToken {
     }
 
     /// Internal node hash: `sha256(0x01 || min(a, b) || max(a, b))`. Sorting
-    /// the pair makes proofs independent of left/right position.
+    /// the pair (byte-wise comparison of the 32-byte hashes) makes proofs
+    /// independent of left/right position. A level with an odd number of
+    /// nodes promotes the unpaired node unchanged.
     fn merkle_node_hash(env: &Env, a: &BytesN<32>, b: &BytesN<32>) -> BytesN<32> {
         let (lo, hi) = if a.to_array() <= b.to_array() {
             (a, b)
@@ -1545,6 +1853,65 @@ impl AllowlistToken {
             .persistent()
             .get(&DataKey::Frozen(address.clone()))
             .unwrap_or(false)
+    }
+
+    fn read_frozen_count(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::FrozenCount)
+            .unwrap_or(0)
+    }
+
+    /// Appends `address` to the frozen-address index and bumps `FrozenCount`.
+    fn frozen_index_push(env: &Env, address: &Address) {
+        let count = Self::read_frozen_count(env);
+        let key = DataKey::FrozenIndex(count);
+        env.storage().persistent().set(&key, address);
+        Self::extend_allowed_ttl(env, &key);
+        env.storage()
+            .instance()
+            .set(&DataKey::FrozenCount, &(count.saturating_add(1)));
+    }
+
+    /// Removes `address` from the frozen-address index by swapping the last
+    /// indexed entry into its slot, keeping the index dense.
+    fn frozen_index_remove(env: &Env, address: &Address) {
+        let count = Self::read_frozen_count(env);
+        if count == 0 {
+            return;
+        }
+        let last_index = count - 1;
+        let mut found: Option<u32> = None;
+        for index in 0..count {
+            let entry: Option<Address> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::FrozenIndex(index));
+            if entry.as_ref() == Some(address) {
+                found = Some(index);
+                break;
+            }
+        }
+        let Some(index) = found else {
+            return;
+        };
+        if index != last_index {
+            if let Some(last) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Address>(&DataKey::FrozenIndex(last_index))
+            {
+                let target_key = DataKey::FrozenIndex(index);
+                env.storage().persistent().set(&target_key, &last);
+                Self::extend_allowed_ttl(env, &target_key);
+            }
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::FrozenIndex(last_index));
+        env.storage()
+            .instance()
+            .set(&DataKey::FrozenCount, &last_index);
     }
 
     /// An entry is active unless it has an expiration ledger that is already
@@ -1689,7 +2056,7 @@ impl AllowlistToken {
         let mut start = digits.len();
         loop {
             start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
+            digits[start] = b'0' + u8::try_from(value % 10).unwrap_or(0);
             value /= 10;
             if value == 0 {
                 break;

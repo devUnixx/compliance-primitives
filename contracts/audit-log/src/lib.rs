@@ -10,7 +10,7 @@
 //! log fills that gap:
 //!
 //! - **Single queryable address** — any contract or client that knows the
-//!   log's contract ID can call `get_entry(index)` or `entry_count()` at
+//!   log's contract ID can call `get_entry(index)` or `get_entry_count()` at
 //!   invocation time, enabling on-chain proof-of-audit patterns (e.g. a
 //!   settlement contract that verifies a prior compliance event exists).
 //! - **Immutable trail** — entries are written with persistent storage and
@@ -65,7 +65,7 @@
 //!   `initialize` (exactly once) can pause and resume writes. The admin is
 //!   *not* checked on `record`: any authorized `source` may write while the
 //!   log is unpaused.
-//! - **Readers (`get_entry`, `entry_count`, `list_entries`, `is_paused`)** —
+//! - **Readers (`get_entry`, `get_entry_count`, `list_entries`, `is_paused`)** —
 //!   unauthenticated. Any contract, client, or script can read. `list_entries`
 //!   returns at most [`MAX_PAGE_SIZE`] entries per call and fails with
 //!   `PageTooLarge` above that, so larger reads page through `start`.
@@ -124,6 +124,14 @@
 //! withdraws a pending proposal and `get_pending_upgrade()` exposes it. Only
 //! the stored admin may propose, commit or cancel, and each step emits an event.
 //!
+//! ## View function naming
+//!
+//! Per the workspace convention documented in `CONTRIBUTING.md`, every
+//! read-only accessor is named `get_<thing>` (e.g. `get_admin`,
+//! `get_entry_count`, `get_pending_upgrade`). Bare accessors such as
+//! `entry_count()` were renamed to `get_entry_count()`; see the follow-up
+//! rename list in `CONTRIBUTING.md`.
+//!
 //! The WASM swap does not touch storage: the admin key and the entry counter
 //! live in instance storage, and every `Entry(index)` lives in persistent
 //! storage under the same `DataKey` variants, so the log is intact and
@@ -162,10 +170,10 @@ pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 
 /// Extend a persistent log entry when its remaining TTL drops below this many
 /// ledgers (~7 days at ~5s/ledger).
-pub const ENTRY_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD;
+pub const ENTRY_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD;
 /// Target remaining TTL, in ledgers, after an entry is extended (~90 days at
 /// ~5s/ledger).
-pub const ENTRY_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
+pub const ENTRY_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO;
 
 // ---------------------------------------------------------------------------
 // Storage types
@@ -407,6 +415,11 @@ impl AuditLog {
     }
 
     /// Return the stored admin address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotInitialized`] if the contract has not been
+    /// initialized.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -416,6 +429,11 @@ impl AuditLog {
 
     /// Propose a new admin. Admin-only. The current admin keeps control until
     /// `new_admin` calls `accept_admin`. Replaces any earlier proposal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotInitialized`] if the contract is not initialized, or
+    /// [`Error::NotAuthorized`] if `admin` is not the stored admin.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
@@ -424,6 +442,12 @@ impl AuditLog {
     }
 
     /// Accept a pending admin transfer. Must be called by the proposed admin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoPendingAdmin`] if no transfer is pending,
+    /// [`Error::PendingAdminMismatch`] if `new_admin` is not the proposed admin,
+    /// or [`Error::NotInitialized`] if the contract is not initialized.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
         new_admin.require_auth();
         let pending = Self::get_pending_admin(env.clone()).ok_or(Error::NoPendingAdmin)?;
@@ -876,6 +900,7 @@ impl AuditLog {
     /// reaches the current entry count. `limit` must not exceed
     /// [`MAX_PAGE_SIZE`] — callers that need more entries should page
     /// through with successive calls.
+    #[must_use]
     pub fn list_entries(env: Env, start: u64, limit: u32) -> Result<Vec<LogEntry>, Error> {
         if limit > MAX_PAGE_SIZE {
             return Err(Error::PageTooLarge);
@@ -922,6 +947,7 @@ impl AuditLog {
     /// tracking was added are never returned. When a range holds more than
     /// `limit` entries, locate its first index with `get_entry_timestamp` and
     /// page through `list_entries`.
+    #[must_use]
     pub fn list_entries_in_range(
         env: Env,
         from_ts: u64,
@@ -976,6 +1002,7 @@ impl AuditLog {
     }
 
     /// Return a paginated list of entries associated with `actor` (as source or subject).
+    #[must_use]
     pub fn list_entries_by_actor(
         env: Env,
         actor: Address,
@@ -1009,6 +1036,7 @@ impl AuditLog {
     }
 
     /// Return a paginated list of entries associated with `action` (kind).
+    #[must_use]
     pub fn list_entries_by_action(
         env: Env,
         action: Symbol,
@@ -1047,6 +1075,7 @@ impl AuditLog {
 
     /// Verifies the cryptographic integrity of the log hash chain starting at `start`
     /// for up to `limit` entries. Returns true if all checked hashes and prev_hashes match.
+    #[must_use]
     pub fn verify_chain(env: Env, start: u64, limit: u32) -> Result<bool, Error> {
         if limit > MAX_PAGE_SIZE {
             return Err(Error::PageTooLarge);

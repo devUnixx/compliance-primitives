@@ -15,6 +15,49 @@ The pinned versions are enforced by:
 - `Cargo.toml`: `soroban-sdk = "27.0.0"` (workspace dependency)
 - `rust-toolchain.toml`: `channel = "1.91.0"`, `targets = ["wasm32v1-none"]`
 
+## Minimum supported soroban-sdk version
+
+The **minimum supported `soroban-sdk` version is `27.0.0`** — the same version
+currently pinned in `Cargo.toml`. This is the lowest SDK release against which
+the workspace's full test suite is guaranteed to compile and pass.
+
+The minimum is validated on every push and pull request by the `min-sdk` CI
+job (see `.github/workflows/ci.yml`). The job:
+
+1. Checks out the repository and installs the Rust toolchain from
+   `rust-toolchain.toml` (including the `wasm32v1-none` target).
+2. Rewrites the workspace `soroban-sdk` dependency to the minimum supported
+   version (`27.0.0`) using `cargo update -p soroban-sdk --precise 27.0.0`
+   (and the same for any `soroban-sdk`-adjacent crates pinned in the
+   workspace), so the build does not silently resolve to a newer release.
+3. Runs `cargo test --workspace` and
+   `cargo clippy --workspace --all-targets -- -D warnings` against that
+   version.
+
+If the `min-sdk` job fails, either the code has started relying on an API
+introduced after the minimum version (fix the code or raise the minimum), or
+the minimum version itself is no longer viable (raise the minimum and update
+this document).
+
+## Raising the minimum supported version
+
+When the minimum supported `soroban-sdk` version needs to increase:
+
+1. Update the `soroban-sdk` version in `Cargo.toml` (and `Cargo.lock`) to the
+   new minimum.
+2. Update the `min-sdk` job in `.github/workflows/ci.yml` so its pinned
+   `--precise` version matches the new minimum.
+3. Update the compatibility matrix above: add a row for the new version with
+   its Rust toolchain, Wasm target, status, and notes, and mark the previous
+   minimum as no longer supported.
+4. Update the "Minimum supported soroban-sdk version" section above with the
+   new version number.
+5. Re-check the API-shape assumptions below against the new minimum and note
+   any that changed.
+6. Run `cargo test --workspace` and
+   `cargo clippy --workspace --all-targets -- -D warnings` locally against the
+   new minimum before opening the PR.
+
 ## API-shape assumptions
 
 The contracts and tests rely on the following soroban-sdk API shapes. Each

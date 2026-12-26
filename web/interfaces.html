@@ -7,8 +7,9 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <nav><div class="wrap"><a class="brand" href="index.html">compliance-primitives</a><a href="index.html">Back to overview</a></div></nav>
-  <main class="wrap interface-docs">
+  <main id="main-content" class="wrap interface-docs">
     <p class="badge">Generated from docs/interfaces</p>
     <h1>Contract interfaces</h1><p>This page lists the public interfaces exposed by the compliance primitives. The site version is generated from the Markdown files in this directory.</p><section class="interface-section"><h2>allowlist-token</h2><p>The wrapper forwards a transfer only when both participants are on the allowlist.</p><pre class="code"><code>add_to_allowlist(admin, address, expiration_ledger)
 is_allowed(address) -&gt; bool

@@ -53,6 +53,47 @@ If the address is on the denylist:
 denylist-gate.check(GAAZI4T...) => 🚫 denied
 ```
 
+## Dry-run policy evaluation
+
+[`dry-run.ts`](./dry-run.ts) demonstrates calling
+`policy-engine.evaluate_dry_run` from off-chain code. It simulates a policy
+check against a deployed `policy-engine` contract without submitting a
+transaction, so you can preview whether an action would be allowed before
+building or signing anything.
+
+### What it demonstrates
+
+- Building a read-only transaction that calls
+  `policy-engine.evaluate_dry_run(...)`
+- Simulating the transaction and decoding the returned result from XDR
+- Printing the dry-run outcome (allowed / denied plus any reason) to the console
+
+### Configuration
+
+Copy `.env.example` to `.env` and set:
+
+| Variable | Description |
+| --- | --- |
+| `POLICY_ENGINE_CONTRACT_ID` | Deployed `policy-engine` contract ID |
+| `ADDRESS_TO_CHECK` | Address to evaluate against the policy |
+| `RPC_URL` | Optional Soroban RPC endpoint (defaults to testnet) |
+
+### Run
+
+```sh
+npm run dry-run
+```
+
+Expected output:
+
+```
+RPC endpoint : https://soroban-testnet.stellar.org
+Contract     : CXXXXXXX...
+Address      : GAAZI4T...
+
+policy-engine.evaluate_dry_run(GAAZI4T...) => ✅ allowed
+```
+
 ## Extending this example
 
 The same pattern works for any read-only function in any of the
@@ -65,6 +106,8 @@ compliance-primitives contracts. To call a different function:
 For `jurisdiction-flag.is_permitted_jurisdiction(address, allowed_codes)` you
 would pass two arguments: an `address` ScVal and a `vec<string>` ScVal.
 For `circuit-breaker.is_frozen()` you would pass no arguments at all.
+For `policy-engine.evaluate_dry_run(...)` see [`dry-run.ts`](./dry-run.ts),
+which simulates a policy check and decodes the result.
 
 ## Wallet integration
 

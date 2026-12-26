@@ -26,6 +26,9 @@
 //! ```
 
 use super::*;
+use crate::admin::AllowlistToken;
+use crate::allowlist::AllowlistTokenClient;
+use crate::Error;
 use ed25519_dalek::SigningKey;
 use proptest::prelude::*;
 use soroban_sdk::testutils::{Address as _, Ledger as _};

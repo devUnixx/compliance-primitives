@@ -43,3 +43,23 @@ cargo build -p rwa-token --target wasm32v1-none --release
 
 See [TESTNET.md](./TESTNET.md) for the reference deployment, walkthrough
 transactions, and how to redeploy after a testnet reset.
+
+## Deploying to other networks
+
+The deploy scripts accept a `--network` flag to target a network other than
+testnet:
+
+```sh
+./deploy.sh --network testnet   # default
+./deploy.sh --network futurenet
+./deploy.sh --network local
+```
+
+| `--network` | RPC URL | Network passphrase |
+| --- | --- | --- |
+| `testnet` (default) | `https://soroban-testnet.stellar.org` | `Test SDF Network ; September 2015` |
+| `futurenet` | `https://rpc-futurenet.stellar.org` | `Test SDF Future Network ; October 2022` |
+| `local` | `http://localhost:8000/soroban/rpc` | `Standalone Network ; February 2017` |
+
+Only `testnet` runs record their results in `testnet-ids.json` and update
+`TESTNET.md`; `futurenet` and `local` deployments leave those files untouched.

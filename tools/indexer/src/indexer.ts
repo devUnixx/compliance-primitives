@@ -16,11 +16,13 @@ import type { Storage } from "./storage.js";
 import type { HealthServer } from "./health.js";
 import { SorobanRpc } from "./rpc.js";
 import { decodeEvent } from "./decoder.js";
+import { createLogger, type Logger } from "./logger.js";
 
 export class Indexer {
   private rpc: SorobanRpc;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private readonly log: Logger;
 
   constructor(
     private readonly config: Config,
@@ -29,13 +31,14 @@ export class Indexer {
     private readonly health?: HealthServer
   ) {
     this.rpc = new SorobanRpc(config.rpcUrl);
+    this.log = createLogger({ format: config.logFormat, component: "indexer" });
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
-    console.log(`Indexer started. RPC: ${this.config.rpcUrl}`);
-    console.log(`Poll interval: ${this.config.pollIntervalMs}ms`);
+    this.log.info("Indexer started", { rpcUrl: this.config.rpcUrl });
+    this.log.info("Poll interval configured", { pollIntervalMs: this.config.pollIntervalMs });
     void this.tick();
   }
 
@@ -54,7 +57,9 @@ export class Indexer {
       await this.poll();
       this.health?.recordPoll();
     } catch (err) {
-      console.error("Poll error (will retry):", err);
+      this.log.error("Poll error (will retry)", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       this.schedule();
     }
@@ -78,7 +83,7 @@ export class Indexer {
     ].filter(Boolean);
 
     if (contractIds.length === 0) {
-      console.warn("No contract IDs configured, skipping poll.");
+      this.log.warn("No contract IDs configured, skipping poll");
       return;
     }
 
@@ -93,7 +98,11 @@ export class Indexer {
 
     if (lastIndexed > 0 && startLedger !== lastIndexed + 1) {
       const issue = startLedger < lastIndexed + 1 ? "regression" : "gap";
-      console.warn(`Ledger ${issue} detected: poll starts at ${startLedger} after checkpoint ${lastIndexed}`);
+      this.log.warn(`Ledger ${issue} detected: poll starts at ${startLedger} after checkpoint ${lastIndexed}`, {
+        issue,
+        startLedger,
+        lastIndexed,
+      });
     }
 
     const latest = await this.rpc.getLatestLedger();
@@ -102,7 +111,10 @@ export class Indexer {
       : latest;
 
     if (this.config.endLedger > 0 && lastIndexed >= this.config.endLedger) {
-      console.log(`Backfill complete through ledger ${this.config.endLedger}`);
+      this.log.info(`Backfill complete through ledger ${this.config.endLedger}`, {
+        endLedger: this.config.endLedger,
+        lastIndexed,
+      });
       this.running = false;
       return;
     }
@@ -112,7 +124,11 @@ export class Indexer {
       return;
     }
 
-    console.log(`Fetching events ledgers ${startLedger}–${targetLedger} (${contractIds.length} contract(s))`);
+    this.log.info(`Fetching events ledgers ${startLedger}–${targetLedger} (${contractIds.length} contract(s))`, {
+      startLedger,
+      targetLedger,
+      contractCount: contractIds.length,
+    });
 
     // Paginate through all events in the range
     let cursor: string | undefined;
@@ -127,11 +143,17 @@ export class Indexer {
       });
 
       if (result.latestLedger < lastIndexed) {
-        console.warn(`Ledger regression detected: getEvents reports ${result.latestLedger} after checkpoint ${lastIndexed}; retaining checkpoint`);
+        this.log.warn(
+          `Ledger regression detected: getEvents reports ${result.latestLedger} after checkpoint ${lastIndexed}; retaining checkpoint`,
+          { issue: "regression", reportedLedger: result.latestLedger, lastIndexed }
+        );
         return;
       }
       if (eventHorizon !== null && result.latestLedger < eventHorizon) {
-        console.warn(`Ledger regression detected during pagination: ${result.latestLedger} after ${eventHorizon}; stopping at the last covered ledger`);
+        this.log.warn(
+          `Ledger regression detected during pagination: ${result.latestLedger} after ${eventHorizon}; stopping at the last covered ledger`,
+          { issue: "regression", reportedLedger: result.latestLedger, eventHorizon }
+        );
         break;
       }
       eventHorizon = result.latestLedger;
@@ -159,7 +181,10 @@ export class Indexer {
     } while (cursor);
 
     if (eventHorizon === null || eventHorizon < targetLedger) {
-      console.warn(`Ledger gap detected: requested through ${targetLedger}, but getEvents reports through ${eventHorizon ?? "no ledger"}`);
+      this.log.warn(
+        `Ledger gap detected: requested through ${targetLedger}, but getEvents reports through ${eventHorizon ?? "no ledger"}`,
+        { issue: "gap", targetLedger, eventHorizon }
+      );
     }
 
     const indexedThrough = eventHorizon === null || eventHorizon < startLedger
@@ -168,11 +193,19 @@ export class Indexer {
     if (indexedThrough > lastIndexed) await this.db.setLastIndexedLedger(indexedThrough);
 
     if (totalProcessed > 0) {
-      console.log(`Processed ${totalProcessed} event(s) through ledger ${indexedThrough}`);
+      this.log.info(`Processed ${totalProcessed} event(s) through ledger ${indexedThrough}`, {
+        totalProcessed,
+        indexedThrough,
+        startLedger,
+        targetLedger,
+      });
     }
 
     if (this.config.endLedger > 0 && indexedThrough >= this.config.endLedger) {
-      console.log(`Backfill complete through ledger ${this.config.endLedger}`);
+      this.log.info(`Backfill complete through ledger ${this.config.endLedger}`, {
+        endLedger: this.config.endLedger,
+        indexedThrough,
+      });
       this.running = false;
     }
   }

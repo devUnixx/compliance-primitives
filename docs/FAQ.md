@@ -132,6 +132,26 @@ Actual fees depend on the network's current resource-fee schedule, which is
 not fixed in this repo. Re-measure with `simulateTransaction` on the network
 you target before you quote a number to a user.
 
+### How much does a compliant transfer cost compared to a plain transfer?
+
+These figures are **estimates** from [`BENCHMARKS.md`](../BENCHMARKS.md), not
+live measurements. Depending on the compliance scope you apply, a compliant
+transfer is estimated to add roughly **6-16%** overhead relative to a plain
+transfer. The components are:
+
+- **Per-check CPU estimates**: denylist ~125 instructions, allowlist ~200
+  instructions, jurisdiction ~150 instructions.
+- **Policy-engine routing overhead**: ~5% (~20 instructions) to route a check
+  through the policy engine.
+- **Short-circuit savings**: `CombineOp` ordering matters. Put the cheapest or
+  most likely to fail check first so later checks are skipped when an earlier
+  one rejects the transfer.
+
+Actual fees depend on the network's current resource-fee schedule, which is
+not fixed in this repo. See [`BENCHMARKS.md`](../BENCHMARKS.md) for the
+detailed figures and methodology, and re-measure with `simulateTransaction`
+on the network you target before quoting a number to a user.
+
 ### What about batch sizes?
 
 Batch operations have caps (for example `MAX_BATCH_SIZE = 45` in

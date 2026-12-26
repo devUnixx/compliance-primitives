@@ -38,6 +38,7 @@ Both are covered in this guide with concrete worked examples.
 - [Consolidating hand-wired composition into `policy-engine`](#consolidating-hand-wired-composition-into-policy-engine)
 - [Worked example: `mapping(address => bool) allowed` → `allowlist-token`](#worked-example-mappingaddress--bool-allowed--allowlist-token)
 - [Upgrading `audit-log` to the timelocked flow](#upgrading-audit-log-to-the-timelocked-flow)
+- [Deprecating public contract functions](#deprecating-public-contract-functions)
 - [Testing your migration](#testing-your-migration)
 
 ---
@@ -904,6 +905,80 @@ For a log that is already deployed:
   so that `list_writers` returns it and it counts towards the 50-writer cap.
 - Entries recorded earlier have no stored timestamp, so
   `list_entries_in_range` does not return them. Read them with `list_entries`.
+
+---
+
+## Deprecating public contract functions
+
+Several contracts in this repo expose functions that overlap in purpose —
+for example `transfer_admin` (single-step admin handover) and
+`propose_admin` / `accept_admin` (two-step handover).  When a function is
+superseded, we deprecate it rather than removing it outright, because
+deployed contracts and off-chain tooling may still call it.  This section
+defines that process; it is the canonical deprecation policy for every
+public contract function in this repo.
+
+### Policy
+
+1. **Announce before changing behaviour.** A function is marked deprecated
+   in a release that still supports it.  Deprecation is announced in the
+   changelog, in the function's doc comment (with a `#[deprecated]`-style
+   note in the Rust source), and in this guide when the replacement
+   requires caller changes.
+2. **Keep the old function working for at least one minor release.**
+   During the deprecation window the old function must behave exactly as
+   before — same signature, same storage effects, same events.  Do not
+   silently change its semantics or make it a no-op.
+3. **Point to the replacement.** The deprecation notice names the
+   replacement function(s) and, where the call sequence differs (as with
+   `transfer_admin` vs `propose_admin` + `accept_admin`), links to the
+   migration guidance below.
+4. **Remove only in a major release.** Removal happens no earlier than the
+   next major version, after the deprecation window has elapsed.  The
+   removal is called out in the changelog as a breaking change.
+5. **Never reuse a deprecated name.** A removed function's name is not
+   reused for a different signature or meaning.
+
+### Worked example: `transfer_admin` → `propose_admin` / `accept_admin`
+
+`transfer_admin(admin, new_admin)` hands admin rights over in one step: if
+`new_admin` is a typo or a contract that cannot call `accept_admin`, the
+admin role is lost.  The two-step flow fixes this:
+
+| Old (deprecated) | New |
+|---|---|
+| `transfer_admin(admin, new_admin)` | `propose_admin(admin, new_admin)` then `accept_admin(new_admin)` |
+| Admin changes immediately | Admin changes only after `new_admin` accepts |
+| No way to cancel a mistaken transfer | `cancel_admin_transfer(admin)` withdraws the proposal |
+
+Migration for callers:
+
+```sh
+# Before
+stellar contract invoke --id "$CONTRACT_ID" --source admin --network testnet \
+  -- transfer_admin --admin <admin> --new_admin <new-admin>
+
+# After: propose, then have the new admin accept
+stellar contract invoke --id "$CONTRACT_ID" --source admin --network testnet \
+  -- propose_admin --admin <admin> --new_admin <new-admin>
+
+stellar contract invoke --id "$CONTRACT_ID" --source new-admin --network testnet \
+  -- accept_admin --new_admin <new-admin>
+```
+
+During the deprecation window `transfer_admin` continues to work as
+before, so existing scripts do not break; new integrations should use the
+two-step flow.
+
+### Migration guidance requirements
+
+Every deprecation notice in this repo must include:
+
+- the deprecated function's name and the release in which it was deprecated;
+- the replacement function(s) and the call sequence, if it differs;
+- a before/after snippet (CLI or Rust) showing the caller change;
+- any storage or event differences callers must account for;
+- the earliest release in which the old function may be removed.
 
 ---
 

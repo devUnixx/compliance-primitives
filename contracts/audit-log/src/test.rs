@@ -252,6 +252,19 @@ fn test_double_initialize_fails() {
     assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
 }
 
+/// Re-initialization must fail even when the second caller is a different
+/// address, and the originally stored admin must remain unchanged.
+#[test]
+fn test_reinitialize_with_different_admin_fails() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let other = Address::generate(&env);
+
+    let result = client.try_initialize(&other);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+    assert_eq!(client.get_admin(), admin);
+}
+
 #[test]
 fn test_get_admin_returns_initialized_admin() {
     let env = Env::default();
@@ -854,6 +867,45 @@ fn test_cancel_admin_proposal() {
     assert_eq!(client.get_pending_admin(), None);
     assert_eq!(client.try_accept_admin(&new_admin), Err(Ok(Error::NoPendingAdmin)));
     assert_eq!(client.get_admin(), admin);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #983: upgrade entry points must reject non-admin callers
+// ---------------------------------------------------------------------------
+
+/// `upgrade` must return `Err(Error::NotAuthorized)` when called by an
+/// address that is not the stored admin.
+#[test]
+fn test_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    let result = client.try_upgrade(&impostor, &wasm_hash);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "upgrade must reject a non-admin caller"
+    );
+}
+
+/// `migrate` must return `Err(Error::NotAuthorized)` when called by an
+/// address that is not the stored admin.
+#[test]
+fn test_migrate_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+
+    let impostor = Address::generate(&env);
+
+    let result = client.try_migrate(&impostor);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "migrate must reject a non-admin caller"
+    );
 }
 
 // ---------------------------------------------------------------------------

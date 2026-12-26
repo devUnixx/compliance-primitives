@@ -64,6 +64,46 @@ jobs:
       - name: Run doc tests
         run: cargo test --workspace --doc --verbose
 
+  min-sdk:
+    name: cargo test (minimum soroban-sdk)
+    runs-on: ubuntu-latest
+    # Validates the compatibility matrix in docs/SOROBAN_SDK_COMPAT.md (#993).
+    # Pins soroban-sdk to the minimum supported version and runs the full
+    # workspace test suite against it. Keep MIN_SOROBAN_SDK_VERSION and the
+    # Rust toolchain in sync with docs/SOROBAN_SDK_COMPAT.md.
+    env:
+      MIN_SOROBAN_SDK_VERSION: "22.0.0"
+      MIN_RUST_TOOLCHAIN: "1.84.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (minimum supported toolchain)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MIN_RUST_TOOLCHAIN }}
+          targets: wasm32v1-none
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: min-sdk
+      - name: Pin soroban-sdk to minimum supported version
+        run: |
+          set -e
+          # Downgrade every soroban-sdk* crate in the lockfile to the minimum
+          # supported version so the tests exercise the documented floor.
+          cargo update -p soroban-sdk --precise "$MIN_SOROBAN_SDK_VERSION"
+          for crate in soroban-sdk-macros soroban-env-host soroban-env-common soroban-env-guest; do
+            if cargo tree -i "$crate" >/dev/null 2>&1; then
+              echo "Pinning $crate to $MIN_SOROBAN_SDK_VERSION"
+              cargo update -p "$crate" --precise "$MIN_SOROBAN_SDK_VERSION" || true
+            fi
+          done
+      - name: Run tests against minimum soroban-sdk
+        run: cargo test --workspace --verbose
+      - name: Run doc tests against minimum soroban-sdk
+        run: cargo test --workspace --doc --verbose
+      - name: Build contracts to wasm against minimum soroban-sdk
+        run: cargo build --workspace --target wasm32v1-none --release
+
   feature-flags:
     name: cargo check (${{ matrix.features }})
     runs-on: ubuntu-latest
@@ -267,6 +307,16 @@ jobs:
             git diff docs/ERRORS.md
             exit 1
           fi
+
+  contracterror-discriminants:
+    name: contracterror discriminant stability check
+    runs-on: ubuntu-latest
+    # Every #[contracterror] enum must declare explicit, unique, documented
+    # discriminants: changing them silently breaks clients (#986).
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify #[contracterror] discriminants are stable and documented
+        run: python3 scripts/check-contracterror-discriminants.py
 
   examples-test:
     name: test all examples

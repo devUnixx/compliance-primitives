@@ -1,6 +1,16 @@
 //! Shared mock contracts and helpers used by both `test` and `fuzz` modules.
 
+use compliance_test_utils::test_env;
 use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
+
+/// Create a fresh test environment with a funded admin address.
+///
+/// Thin wrapper around the shared `compliance-test-utils` helper so that
+/// policy-engine tests and fuzz targets share identical setup.
+#[must_use]
+pub fn setup_env() -> (Env, Address) {
+    test_env()
+}
 
 // ---------------------------------------------------------------------------
 // Inline mock: denylist check
@@ -14,6 +24,8 @@ pub struct MockDenylist;
 
 #[contractimpl]
 impl MockDenylist {
+    /// Returns the check interface version implemented by this mock.
+    #[must_use]
     pub fn interface_version(_env: Env) -> u32 {
         crate::CHECK_INTERFACE_VERSION
     }
@@ -24,6 +36,7 @@ impl MockDenylist {
     }
 
     /// Returns `true` if address is NOT denied.
+    #[must_use]
     pub fn check(env: Env, address: Address) -> bool {
         !env.storage()
             .persistent()
@@ -45,6 +58,8 @@ pub struct MockJurisdiction;
 
 #[contractimpl]
 impl MockJurisdiction {
+    /// Returns the check interface version implemented by this mock.
+    #[must_use]
     pub fn interface_version(_env: Env) -> u32 {
         crate::CHECK_INTERFACE_VERSION
     }
@@ -55,6 +70,7 @@ impl MockJurisdiction {
     }
 
     /// Returns `true` iff the stored code for `address` is in `allowed_codes`.
+    #[must_use]
     pub fn is_permitted_jurisdiction(
         env: Env,
         address: Address,
@@ -94,6 +110,7 @@ impl MockCircuitBreaker {
     }
 
     /// Returns `true` if the circuit-breaker has been frozen.
+    #[must_use]
     pub fn is_frozen(env: Env) -> bool {
         env.storage()
             .instance()
